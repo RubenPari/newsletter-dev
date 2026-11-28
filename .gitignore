@@ -1,0 +1,17 @@
+# Rust
+/backend/target/
+
+# Frontend & E2E
+node_modules/
+.pnpm-store/
+/frontend/dist/
+/frontend/test-results/
+/frontend/playwright-report/
+/playwright-report/
+/test-results/
+*.tsbuildinfo
+
+# Environment & local state
+.env
+.env.local
+.DS_Store
