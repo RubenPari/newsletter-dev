@@ -1,6 +1,10 @@
+export type TranslationStatus = "pending" | "ready" | "failed";
+
 export interface Article {
   id: string;
   title: string;
+  translatedTitle: string | null;
+  translationStatus: TranslationStatus;
   url: string;
   sourceName: string;
   sourceIconUrl: string | null;
@@ -9,6 +13,12 @@ export interface Article {
   tags: string[];
   upvotesCount: number;
   commentsCount: number;
+}
+
+export interface ArticleTranslationState {
+  id: string;
+  translatedTitle: string | null;
+  translationStatus: TranslationStatus;
 }
 
 export interface FeedResponse {
@@ -30,6 +40,39 @@ async function parseError(res: Response, fallback: string): Promise<string> {
   } catch {
     return fallback;
   }
+}
+
+async function authenticatedFetch(
+  endpoint: string,
+  init: RequestInit,
+  fallbackError: string,
+): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
+      ...init,
+      credentials: "same-origin",
+    });
+  } catch {
+    throw new Error(
+      "Impossibile contattare il server. Controlla la connessione e riprova.",
+    );
+  }
+
+  if (res.status === 401) {
+    throw new UnauthorizedError(
+      await parseError(
+        res,
+        "Sessione scaduta. Inserisci di nuovo il passcode.",
+      ),
+    );
+  }
+
+  if (!res.ok) {
+    throw new Error(await parseError(res, fallbackError));
+  }
+
+  return res;
 }
 
 export async function fetchSession(): Promise<boolean> {
@@ -59,36 +102,29 @@ export async function loginWithPasscode(passcode: string): Promise<void> {
 
 export async function fetchForYouFeed(refresh = false): Promise<FeedResponse> {
   const endpoint = refresh ? "/api/feeds/foryou/refresh" : "/api/feeds/foryou";
-  const method = refresh ? "POST" : "GET";
-  let res: Response;
-  try {
-    res = await fetch(endpoint, {
-      method,
-      credentials: "same-origin",
-    });
-  } catch {
-    throw new Error(
-      "Impossibile contattare il server. Controlla la connessione e riprova.",
-    );
-  }
-
-  if (res.status === 401) {
-    throw new UnauthorizedError(
-      await parseError(
-        res,
-        "Sessione scaduta. Inserisci di nuovo il passcode.",
-      ),
-    );
-  }
-
-  if (!res.ok) {
-    throw new Error(
-      await parseError(
-        res,
-        "Impossibile recuperare le notizie da daily.dev in questo momento. Riprova tra poco.",
-      ),
-    );
-  }
-
+  const res = await authenticatedFetch(
+    endpoint,
+    { method: refresh ? "POST" : "GET" },
+    "Impossibile recuperare le notizie da daily.dev in questo momento. Riprova tra poco.",
+  );
   return (await res.json()) as FeedResponse;
+}
+
+export async function pollArticleTranslations(
+  ids: string[],
+): Promise<ArticleTranslationState[]> {
+  if (ids.length === 0) return [];
+
+  const res = await authenticatedFetch(
+    "/api/articles/translations",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    },
+    "Impossibile verificare lo stato delle traduzioni.",
+  );
+
+  const body = (await res.json()) as { items: ArticleTranslationState[] };
+  return body.items;
 }

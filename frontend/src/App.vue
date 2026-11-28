@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
   type Article,
   UnauthorizedError,
   fetchForYouFeed,
   fetchSession,
+  pollArticleTranslations,
 } from "./api";
 import ArticleCard from "./components/ArticleCard.vue";
 import PasscodeGate from "./components/PasscodeGate.vue";
+
+const POLL_INTERVAL_MS = 220;
+const MAX_POLL_ATTEMPTS = 120;
 
 const checkingSession = ref(true);
 const authenticated = ref(false);
@@ -17,11 +21,72 @@ const loadingFeed = ref(false);
 const refreshing = ref(false);
 const feedError = ref<string | null>(null);
 
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let pollGeneration = 0;
+
 const showSkeleton = computed(
   () => loadingFeed.value || (refreshing.value && articles.value.length === 0),
 );
 
+function stopTranslationPolling() {
+  pollGeneration += 1;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function scheduleTranslationPoll(generation: number, attempt = 0) {
+  const pendingIds = articles.value
+    .filter((a) => a.translationStatus === "pending")
+    .map((a) => a.id);
+
+  if (pendingIds.length === 0) {
+    return;
+  }
+
+  if (attempt >= MAX_POLL_ATTEMPTS) {
+    for (const item of articles.value) {
+      if (item.translationStatus === "pending") {
+        item.translationStatus = "failed";
+      }
+    }
+    return;
+  }
+
+  pollTimer = setTimeout(async () => {
+    if (generation !== pollGeneration) return;
+
+    try {
+      const updates = await pollArticleTranslations(pendingIds);
+      if (generation !== pollGeneration) return;
+
+      const byId = new Map(updates.map((u) => [u.id, u]));
+      for (const item of articles.value) {
+        const updated = byId.get(item.id);
+        if (updated) {
+          item.translatedTitle = updated.translatedTitle;
+          item.translationStatus = updated.translationStatus;
+        }
+      }
+
+      scheduleTranslationPoll(generation, attempt + 1);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        stopTranslationPolling();
+        authenticated.value = false;
+        articles.value = [];
+        return;
+      }
+      scheduleTranslationPoll(generation, attempt + 1);
+    }
+  }, POLL_INTERVAL_MS);
+}
+
 async function loadFeed(forceRefresh = false) {
+  stopTranslationPolling();
+  const currentGen = pollGeneration;
+
   if (forceRefresh) {
     refreshing.value = true;
   } else {
@@ -32,6 +97,7 @@ async function loadFeed(forceRefresh = false) {
   try {
     const data = await fetchForYouFeed(forceRefresh);
     articles.value = data.articles;
+    scheduleTranslationPoll(currentGen);
   } catch (err) {
     if (err instanceof UnauthorizedError) {
       authenticated.value = false;
@@ -42,6 +108,7 @@ async function loadFeed(forceRefresh = false) {
       err instanceof Error
         ? err.message
         : "Impossibile recuperare le notizie da daily.dev in questo momento.";
+    scheduleTranslationPoll(currentGen);
   } finally {
     loadingFeed.value = false;
     refreshing.value = false;
@@ -62,6 +129,10 @@ onMounted(async () => {
   } finally {
     checkingSession.value = false;
   }
+});
+
+onUnmounted(() => {
+  stopTranslationPolling();
 });
 </script>
 

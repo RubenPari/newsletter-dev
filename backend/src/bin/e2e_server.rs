@@ -1,11 +1,11 @@
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use newsletter_dev_backend::{
-    AppState, Article, AuthConfig, FakeExternalContentAdapter, UpstreamError, build_app,
+    AppState, AuthConfig, FakeExternalContentAdapter, UpstreamError, UpstreamPost, build_app,
     run_migrations,
 };
 use serde::Deserialize;
 use sqlx::{Connection, Executor, PgConnection, PgPool, postgres::PgPoolOptions};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 struct E2eControlState {
@@ -22,7 +22,12 @@ struct ConfigureUpstreamPayload {
     delay_ms: u64,
     error: Option<String>,
     #[serde(default)]
-    articles: Vec<Article>,
+    articles: Vec<UpstreamPost>,
+    #[serde(default)]
+    translation_delay_ms: u64,
+    translation_error: Option<String>,
+    #[serde(default)]
+    translations: HashMap<String, String>,
 }
 
 async fn configure_e2e(
@@ -35,12 +40,23 @@ async fn configure_e2e(
             .await
             .expect("truncate e2e tables");
     }
+    let _ = ctrl.fake.take_translated_ids();
     ctrl.fake.set_delay(Duration::from_millis(payload.delay_ms));
     if let Some(err) = payload.error {
         ctrl.fake.set_error(UpstreamError::Unavailable(err));
     } else {
-        ctrl.fake.set_articles(payload.articles);
+        ctrl.fake.set_posts(payload.articles);
     }
+
+    ctrl.fake
+        .set_translation_delay(Duration::from_millis(payload.translation_delay_ms));
+    if let Some(err) = payload.translation_error {
+        ctrl.fake
+            .set_translation_error(UpstreamError::Unavailable(err));
+    } else {
+        ctrl.fake.set_translations(payload.translations);
+    }
+
     StatusCode::NO_CONTENT
 }
 
@@ -74,17 +90,17 @@ async fn main() {
         .expect("connect to E2E database");
     run_migrations(&db).await.expect("run E2E migrations");
 
-    let fake = Arc::new(FakeExternalContentAdapter::with_articles(vec![]));
-    let app = build_app(AppState {
-        auth: AuthConfig {
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![]));
+    let app = build_app(AppState::new(
+        AuthConfig {
             app_password: std::env::var("APP_PASSWORD")
                 .unwrap_or_else(|_| "passcode-e2e-2026".into()),
             session_secret: "e2e-session-secret-key-32-bytes-minimum".into(),
             secure_cookie: false,
         },
-        db: db.clone(),
-        upstream: fake.clone(),
-    })
+        db.clone(),
+        fake.clone(),
+    ))
     .merge(
         Router::new()
             .route("/__e2e/configure", post(configure_e2e))

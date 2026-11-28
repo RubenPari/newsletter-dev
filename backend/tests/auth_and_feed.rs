@@ -3,19 +3,24 @@ use axum::{
     body::Body,
     http::{HeaderMap, Request, StatusCode, header},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{TimeZone, Utc};
 use http_body_util::BodyExt;
 use newsletter_dev_backend::{
-    AppState, Article, AuthConfig, DailyDevHttpAdapter, ExternalContentPort,
-    FakeExternalContentAdapter, UpstreamError, build_app, run_migrations,
+    AppState, AuthConfig, ExternalContentPort, FakeExternalContentAdapter,
+    HttpExternalContentAdapter, LlmConfig, TitleTranslationInput, UpstreamError, UpstreamPost,
+    build_app, run_migrations,
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, PgConnection, PgPool, postgres::PgPoolOptions};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tower::ServiceExt;
 
@@ -89,8 +94,8 @@ impl TestDatabase {
     }
 }
 
-fn sample_article(id: &str, title: &str, url: &str) -> Article {
-    Article {
+fn sample_post(id: &str, title: &str, url: &str) -> UpstreamPost {
+    UpstreamPost {
         id: id.to_string(),
         title: title.to_string(),
         url: url.to_string(),
@@ -134,12 +139,12 @@ async fn login_cookie(app: &Router) -> String {
 #[tokio::test]
 async fn unauthenticated_session_and_feed_requests_are_rejected() {
     let test_db = TestDatabase::create().await;
-    let fake = Arc::new(FakeExternalContentAdapter::with_articles(vec![]));
-    let app = build_app(AppState {
-        auth: test_auth_config(),
-        db: test_db.pool.clone(),
-        upstream: fake,
-    });
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![]));
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake,
+    ));
 
     let session_res = app
         .clone()
@@ -179,17 +184,18 @@ async fn unauthenticated_session_and_feed_requests_are_rejected() {
         "expected Italian error message, got: {feed_body}"
     );
 
-    let refresh_res = app
+    let poll_res = app
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/feeds/foryou/refresh")
-                .body(Body::empty())
+                .uri("/api/articles/translations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "ids": ["post-1"] }).to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(refresh_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(poll_res.status(), StatusCode::UNAUTHORIZED);
 
     test_db.cleanup().await;
 }
@@ -197,12 +203,12 @@ async fn unauthenticated_session_and_feed_requests_are_rejected() {
 #[tokio::test]
 async fn login_rejects_wrong_passcode_and_issues_90_day_signed_cookie_on_valid_passcode() {
     let test_db = TestDatabase::create().await;
-    let fake = Arc::new(FakeExternalContentAdapter::with_articles(vec![]));
-    let app = build_app(AppState {
-        auth: test_auth_config(),
-        db: test_db.pool.clone(),
-        upstream: fake,
-    });
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![]));
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake,
+    ));
 
     let bad_res = app
         .clone()
@@ -290,23 +296,23 @@ async fn login_rejects_wrong_passcode_and_issues_90_day_signed_cookie_on_valid_p
 #[tokio::test]
 async fn for_you_feed_persists_in_postgres_serves_cached_snapshot_and_updates_on_refresh() {
     let test_db = TestDatabase::create().await;
-    let fake = Arc::new(FakeExternalContentAdapter::with_articles(vec![
-        sample_article(
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![
+        sample_post(
             "post-1",
             "Async Rust in Production",
             "https://blog.rust-lang.org/2026/11/async-rust",
         ),
-        sample_article(
+        sample_post(
             "post-2",
             "PostgreSQL Indexing Deep Dive",
             "https://postgresql.org/articles/indexing",
         ),
     ]));
-    let app = build_app(AppState {
-        auth: test_auth_config(),
-        db: test_db.pool.clone(),
-        upstream: fake.clone(),
-    });
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake.clone(),
+    ));
     let cookie = login_cookie(&app).await;
 
     let first_res = app
@@ -339,7 +345,7 @@ async fn for_you_feed_persists_in_postgres_serves_cached_snapshot_and_updates_on
     assert_eq!(items[0]["upvotesCount"], json!(142));
     assert_eq!(items[0]["commentsCount"], json!(19));
 
-    fake.set_articles(vec![sample_article(
+    fake.set_posts(vec![sample_post(
         "post-3",
         "Vue 3 Composition Patterns",
         "https://vuejs.org/blog/composition-patterns",
@@ -388,20 +394,21 @@ async fn for_you_feed_persists_in_postgres_serves_cached_snapshot_and_updates_on
         json!("Vue 3 Composition Patterns")
     );
 
+    tokio::time::sleep(Duration::from_millis(50)).await;
     test_db.cleanup().await;
 }
 
 #[tokio::test]
 async fn upstream_failure_returns_clear_italian_error_message() {
     let test_db = TestDatabase::create().await;
-    let fake = Arc::new(FakeExternalContentAdapter::with_articles(vec![]));
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![]));
     fake.set_error(UpstreamError::Unavailable("connection reset".to_string()));
 
-    let app = build_app(AppState {
-        auth: test_auth_config(),
-        db: test_db.pool.clone(),
-        upstream: fake,
-    });
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake,
+    ));
     let cookie = login_cookie(&app).await;
 
     let res = app
@@ -429,7 +436,7 @@ async fn upstream_failure_returns_clear_italian_error_message() {
 }
 
 #[tokio::test]
-async fn daily_dev_http_adapter_parses_official_openapi_payload_and_skips_non_external_urls() {
+async fn http_adapter_parses_official_openapi_payload_and_skips_non_external_urls() {
     let upstream_server = Router::new().route(
         "/feeds/foryou",
         get(|headers: HeaderMap| async move {
@@ -484,20 +491,269 @@ async fn daily_dev_http_adapter_parses_official_openapi_payload_and_skips_non_ex
         axum::serve(listener, upstream_server).await.unwrap();
     });
 
-    let adapter = DailyDevHttpAdapter::new(format!("http://{addr}"), "dda_test_token_123");
-    let articles = adapter
+    let adapter = HttpExternalContentAdapter::new(format!("http://{addr}"), "dda_test_token_123");
+    let posts = adapter
         .fetch_for_you_feed()
         .await
         .expect("fetch from stub daily.dev server");
 
-    assert_eq!(articles.len(), 1);
-    assert_eq!(articles[0].id, "dd-99");
-    assert_eq!(
-        articles[0].url,
-        "https://fasterthanli.me/articles/zero-copy"
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].id, "dd-99");
+    assert_eq!(posts[0].url, "https://fasterthanli.me/articles/zero-copy");
+    assert_eq!(posts[0].source_name, "fasterthanli.me");
+    assert_eq!(posts[0].read_time_minutes, Some(11));
+    assert_eq!(posts[0].upvotes_count, 310);
+    assert_eq!(posts[0].comments_count, 27);
+}
+
+#[tokio::test]
+async fn two_phase_translation_returns_immediately_skips_cached_ids_and_degrades_gracefully() {
+    let test_db = TestDatabase::create().await;
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![
+        sample_post(
+            "post-1",
+            "Understanding SSR Hydration and Deadlock Prevention",
+            "https://example.com/ssr-hydration",
+        ),
+        sample_post(
+            "post-2",
+            "Zero-Copy Parsing in Rust",
+            "https://example.com/zero-copy",
+        ),
+    ]));
+    fake.set_translation_delay(Duration::from_millis(220));
+    fake.set_translations(HashMap::from([
+        (
+            "post-1".to_string(),
+            "Comprendere la hydration SSR e prevenire i deadlock".to_string(),
+        ),
+        (
+            "post-2".to_string(),
+            "Parsing zero-copy in Rust".to_string(),
+        ),
+    ]));
+
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake.clone(),
+    ));
+    let cookie = login_cookie(&app).await;
+
+    // Phase 1: GET /api/feeds/foryou responds immediately without waiting for the 220ms LLM
+    let started = Instant::now();
+    let initial_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/foryou")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(initial_res.status(), StatusCode::OK);
+    assert!(
+        elapsed < Duration::from_millis(160),
+        "feed response blocked on LLM ({elapsed:?})"
     );
-    assert_eq!(articles[0].source_name, "fasterthanli.me");
-    assert_eq!(articles[0].read_time_minutes, Some(11));
-    assert_eq!(articles[0].upvotes_count, 310);
-    assert_eq!(articles[0].comments_count, 27);
+
+    let initial_body: Value = serde_json::from_slice(
+        &initial_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let initial_articles = initial_body["articles"].as_array().unwrap();
+    assert_eq!(initial_articles[0]["translationStatus"], json!("pending"));
+    assert_eq!(initial_articles[0]["translatedTitle"], Value::Null);
+
+    // Phase 2: Wait for batch translation to finish, then poll /api/articles/translations
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    assert_eq!(fake.take_translated_ids(), vec!["post-1", "post-2"]);
+
+    let poll_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/articles/translations")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "ids": ["post-1", "post-2"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let poll_body: Value = serde_json::from_slice(
+        &poll_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let polled = poll_body["items"].as_array().unwrap();
+    assert_eq!(polled.len(), 2);
+    assert_eq!(polled[0]["translationStatus"], json!("ready"));
+    assert_eq!(
+        polled[0]["translatedTitle"],
+        json!("Comprendere la hydration SSR e prevenire i deadlock")
+    );
+
+    // Reloading the cached feed invokes the LLM 0 times
+    let cached_reload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/foryou")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_reload.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        fake.take_translated_ids().is_empty(),
+        "cached articles must never re-invoke the LLM provider"
+    );
+
+    // Mixed feed + graceful degradation:
+    // Refresh with [post-1 (already cached!) + post-3 (new!)] while LLM fails
+    fake.set_translation_delay(Duration::from_millis(20));
+    fake.set_translation_error(UpstreamError::Unavailable("llm timeout".to_string()));
+    fake.set_posts(vec![
+        sample_post(
+            "post-1",
+            "Understanding SSR Hydration and Deadlock Prevention",
+            "https://example.com/ssr-hydration",
+        ),
+        sample_post(
+            "post-3",
+            "New Untranslated Article",
+            "https://example.com/new-article",
+        ),
+    ]);
+
+    let refresh_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/feeds/foryou/refresh")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refresh_res.status(), StatusCode::OK);
+    let refresh_body: Value = serde_json::from_slice(
+        &refresh_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let refreshed = refresh_body["articles"].as_array().unwrap();
+    assert_eq!(refreshed[0]["id"], json!("post-1"));
+    assert_eq!(refreshed[0]["translationStatus"], json!("ready"));
+    assert_eq!(
+        refreshed[0]["translatedTitle"],
+        json!("Comprendere la hydration SSR e prevenire i deadlock")
+    );
+    assert_eq!(refreshed[1]["id"], json!("post-3"));
+    assert_eq!(refreshed[1]["translationStatus"], json!("pending"));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Only post-3 was sent to the LLM; cached post-1 was completely skipped!
+    assert_eq!(fake.take_translated_ids(), vec!["post-3"]);
+
+    let degraded_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/articles/translations")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "ids": ["post-1", "post-3"] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let degraded_body: Value = serde_json::from_slice(
+        &degraded_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let degraded_items = degraded_body["items"].as_array().unwrap();
+    assert_eq!(degraded_items[0]["translationStatus"], json!("ready"));
+    assert_eq!(degraded_items[1]["translationStatus"], json!("failed"));
+    assert_eq!(degraded_items[1]["translatedTitle"], Value::Null);
+
+    test_db.cleanup().await;
+}
+
+#[tokio::test]
+async fn openai_compatible_llm_adapter_translates_batch_and_preserves_technical_jargon_prompt() {
+    let llm_server = Router::new().route(
+        "/chat/completions",
+        post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if auth != "Bearer sk-llm-secret" {
+                return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
+            }
+            assert_eq!(payload["model"], json!("gemini-2.5-flash"));
+            let sys_prompt = payload["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                sys_prompt.contains("hydration") && sys_prompt.contains("deadlock"),
+                "system prompt must instruct keeping technical jargon invariant: {sys_prompt}"
+            );
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "```json\n{\"translations\":[{\"id\":\"a1\",\"translatedTitle\":\" Evitare i deadlock nei hook di React con SSR \"}]}\n```"
+                            }
+                        }
+                    ]
+                })),
+            )
+                .into_response()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, llm_server).await.unwrap();
+    });
+
+    let adapter = HttpExternalContentAdapter::with_llm(
+        "http://127.0.0.1:9",
+        "dda_unused",
+        Some(LlmConfig {
+            base_url: format!("http://{addr}"),
+            api_key: "sk-llm-secret".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+        }),
+    );
+
+    let result = adapter
+        .translate_titles(vec![TitleTranslationInput {
+            id: "a1".to_string(),
+            title: "Avoiding Deadlocks in React Hooks with SSR".to_string(),
+        }])
+        .await
+        .expect("translate batch via OpenAI-compatible stub");
+
+    assert_eq!(
+        result.get("a1").map(String::as_str),
+        Some("Evitare i deadlock nei hook di React con SSR")
+    );
 }

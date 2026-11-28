@@ -1,5 +1,5 @@
 use newsletter_dev_backend::{
-    AppState, AuthConfig, DailyDevHttpAdapter, build_app, run_migrations,
+    AppState, AuthConfig, HttpExternalContentAdapter, LlmConfig, build_app, run_migrations,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
@@ -10,6 +10,21 @@ fn require_non_empty_env(name: &str) -> String {
         .unwrap_or_else(|_| panic!("{name} environment variable must be set"));
     assert!(!val.trim().is_empty(), "{name} must not be empty");
     val
+}
+
+fn load_llm_config() -> Option<LlmConfig> {
+    let api_key = std::env::var("LLM_API_KEY").ok()?;
+    if api_key.trim().is_empty() {
+        return None;
+    }
+    let base_url = std::env::var("LLM_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+    let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".to_string());
+    Some(LlmConfig {
+        base_url,
+        api_key,
+        model,
+    })
 }
 
 #[tokio::main]
@@ -32,10 +47,11 @@ async fn main() {
         .expect("connect to PostgreSQL");
     run_migrations(&db).await.expect("run SQL migrations");
 
-    let upstream = Arc::new(DailyDevHttpAdapter::new(
+    let upstream = Arc::new(HttpExternalContentAdapter::with_llm(
         std::env::var("DAILY_DEV_BASE_URL")
             .unwrap_or_else(|_| "https://api.daily.dev/public/v1".into()),
         std::env::var("DAILY_DEV_TOKEN").unwrap_or_default(),
+        load_llm_config(),
     ));
 
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
@@ -47,15 +63,15 @@ async fn main() {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(host != "127.0.0.1" && host != "localhost");
 
-    let app = build_app(AppState {
-        auth: AuthConfig {
+    let app = build_app(AppState::new(
+        AuthConfig {
             app_password,
             session_secret,
             secure_cookie,
         },
         db,
         upstream,
-    });
+    ));
 
     let addr = format!("{host}:{port}");
     tracing::info!("Backend in ascolto su http://{addr}");

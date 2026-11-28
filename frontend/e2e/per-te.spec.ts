@@ -30,12 +30,21 @@ const SAMPLE_ARTICLES = [
   },
 ];
 
+const SAMPLE_TRANSLATIONS = {
+  "art-1": "Concorrenza strutturata nei servizi Axum",
+  "art-2": "Progettare interfacce silenziose senza rumore visivo",
+};
+
 test("richiede il passcode in italiano, rifiuta passcode errati e mantiene la sessione", async ({
   page,
   request,
 }) => {
   await request.post("http://127.0.0.1:3100/__e2e/configure", {
-    data: { clearDb: true, articles: SAMPLE_ARTICLES },
+    data: {
+      clearDb: true,
+      articles: SAMPLE_ARTICLES,
+      translations: SAMPLE_TRANSLATIONS,
+    },
   });
 
   await page.goto("/");
@@ -43,7 +52,7 @@ test("richiede il passcode in italiano, rifiuta passcode errati e mantiene la se
     page.getByRole("heading", { name: /Accesso riservato/i }),
   ).toBeVisible();
   await expect(
-    page.getByText("Structured Concurrency in Axum Services"),
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
   ).toHaveCount(0);
 
   await page.getByLabel(/Passcode/i).fill("passcode-sbagliato");
@@ -55,12 +64,12 @@ test("richiede il passcode in italiano, rifiuta passcode errati e mantiene la se
 
   await expect(page.getByRole("heading", { name: "Per te" })).toBeVisible();
   await expect(
-    page.getByText("Structured Concurrency in Axum Services"),
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
   ).toBeVisible();
 
   await page.reload();
   await expect(
-    page.getByText("Structured Concurrency in Axum Services"),
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
   ).toBeVisible();
 });
 
@@ -69,7 +78,12 @@ test("mostra scheletri di caricamento, metadati in italiano, icona fonte, link d
   request,
 }) => {
   await request.post("http://127.0.0.1:3100/__e2e/configure", {
-    data: { clearDb: true, delayMs: 400, articles: SAMPLE_ARTICLES },
+    data: {
+      clearDb: true,
+      delayMs: 400,
+      articles: SAMPLE_ARTICLES,
+      translations: SAMPLE_TRANSLATIONS,
+    },
   });
 
   await page.goto("/");
@@ -79,7 +93,7 @@ test("mostra scheletri di caricamento, metadati in italiano, icona fonte, link d
   await expect(page.getByTestId("feed-skeleton")).toBeVisible();
 
   await expect(
-    page.getByText("Structured Concurrency in Axum Services"),
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
   ).toBeVisible();
   await expect(page.getByText("Tokio Blog")).toBeVisible();
   await expect(page.getByTestId("source-icon")).toHaveCount(1);
@@ -91,7 +105,7 @@ test("mostra scheletri di caricamento, metadati in italiano, icona fonte, link d
   await expect(page.getByText("34")).toBeVisible();
 
   const directLink = page.getByRole("link", {
-    name: /Apri articolo originale.*Structured Concurrency in Axum Services/i,
+    name: /Apri articolo originale.*Concorrenza strutturata nei servizi Axum/i,
   });
   await expect(directLink).toHaveAttribute(
     "href",
@@ -117,12 +131,126 @@ test("mostra scheletri di caricamento, metadati in italiano, icona fonte, link d
           commentsCount: 42,
         },
       ],
+      translations: {
+        "art-3": "Miglioramenti al vacuum in PostgreSQL 18",
+      },
     },
   });
 
   await page.getByRole("button", { name: /Aggiorna/i }).click();
   await expect(
-    page.getByText("PostgreSQL 18 Vacuum Improvements"),
+    page.getByText("Miglioramenti al vacuum in PostgreSQL 18"),
+  ).toBeVisible();
+});
+
+test("mostra subito i nuovi articoli con Traduzione in corso, li aggiorna da soli in italiano e riusa la cache PostgreSQL", async ({
+  page,
+  request,
+}) => {
+  await request.post("http://127.0.0.1:3100/__e2e/configure", {
+    data: {
+      clearDb: true,
+      articles: SAMPLE_ARTICLES,
+      translationDelayMs: 650,
+      translations: SAMPLE_TRANSLATIONS,
+    },
+  });
+
+  await page.goto("/");
+  await page.getByLabel(/Passcode/i).fill("passcode-e2e-2026");
+  await page.getByRole("button", { name: /Entra/i }).click();
+
+  // Phase 1: Original English title + "Traduzione in corso…" rendered immediately
+  await expect(
+    page.getByText("Structured Concurrency in Axum Services"),
+  ).toBeVisible();
+  await expect(page.getByText("Traduzione in corso…").first()).toBeVisible();
+
+  // Phase 2: Card updates automatically in Italian without manual reload
+  await expect(
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
+  ).toBeVisible();
+  await expect(page.getByText("Traduzione in corso…")).toHaveCount(0);
+
+  // Break the LLM and reload: cached translations on PostgreSQL are served immediately
+  await request.post("http://127.0.0.1:3100/__e2e/configure", {
+    data: {
+      clearDb: false,
+      articles: SAMPLE_ARTICLES,
+      translationError: "llm unreachable",
+    },
+  });
+
+  await page.reload();
+  await expect(
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
+  ).toBeVisible();
+  await expect(page.getByText("Traduzione in corso…")).toHaveCount(0);
+  await expect(page.getByText("Traduzione non disponibile")).toHaveCount(0);
+
+  // Mixed feed on refresh: cached art-1 stays immediately in Italian while brand-new art-4 shows "Traduzione in corso…" then updates
+  await request.post("http://127.0.0.1:3100/__e2e/configure", {
+    data: {
+      clearDb: false,
+      articles: [
+        SAMPLE_ARTICLES[0],
+        {
+          id: "art-4",
+          title: "Avoiding Deadlocks in Async Rust",
+          url: "https://tokio.rs/blog/avoiding-deadlocks",
+          sourceName: "Tokio Blog",
+          sourceIconUrl: null,
+          publishedAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+          readTimeMinutes: 6,
+          tags: ["rust"],
+          upvotesCount: 88,
+          commentsCount: 9,
+        },
+      ],
+      translationDelayMs: 650,
+      translations: {
+        "art-4": "Evitare i deadlock in Rust asincrono",
+      },
+    },
+  });
+
+  await page.getByRole("button", { name: /Aggiorna/i }).click();
+  await expect(
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Avoiding Deadlocks in Async Rust"),
+  ).toBeVisible();
+  await expect(page.getByText("Traduzione in corso…")).toHaveCount(1);
+
+  await expect(
+    page.getByText("Evitare i deadlock in Rust asincrono"),
+  ).toBeVisible();
+  await expect(page.getByText("Traduzione in corso…")).toHaveCount(0);
+});
+
+test("degrada con grazia mostrando il titolo inglese e Traduzione non disponibile se il provider LLM fallisce", async ({
+  page,
+  request,
+}) => {
+  await request.post("http://127.0.0.1:3100/__e2e/configure", {
+    data: {
+      clearDb: true,
+      articles: SAMPLE_ARTICLES,
+      translationDelayMs: 120,
+      translationError: "llm timeout",
+    },
+  });
+
+  await page.goto("/");
+  await page.getByLabel(/Passcode/i).fill("passcode-e2e-2026");
+  await page.getByRole("button", { name: /Entra/i }).click();
+
+  await expect(
+    page.getByText("Structured Concurrency in Axum Services"),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Traduzione non disponibile").first(),
   ).toBeVisible();
 });
 
@@ -143,15 +271,18 @@ test("mostra un messaggio d'errore chiaro in italiano con azione Riprova e prese
   ).toBeVisible();
 
   await request.post("http://127.0.0.1:3100/__e2e/configure", {
-    data: { clearDb: false, articles: SAMPLE_ARTICLES },
+    data: {
+      clearDb: false,
+      articles: SAMPLE_ARTICLES,
+      translations: SAMPLE_TRANSLATIONS,
+    },
   });
 
   await page.getByRole("button", { name: /Riprova/i }).click();
   await expect(
-    page.getByText("Structured Concurrency in Axum Services"),
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
   ).toBeVisible();
 
-  // Subsequent failed refresh shows the error banner while keeping already loaded articles visible
   await request.post("http://127.0.0.1:3100/__e2e/configure", {
     data: { clearDb: false, error: "temporary outage", articles: [] },
   });
@@ -160,6 +291,6 @@ test("mostra un messaggio d'errore chiaro in italiano con azione Riprova e prese
     page.getByText(/Impossibile recuperare le notizie da daily\.dev/i),
   ).toBeVisible();
   await expect(
-    page.getByText("Structured Concurrency in Axum Services"),
+    page.getByText("Concorrenza strutturata nei servizi Axum"),
   ).toBeVisible();
 });

@@ -1,17 +1,30 @@
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::FromRow;
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+const TITLE_TRANSLATION_SYSTEM_PROMPT: &str = "Sei un editor tecnico italiano per sviluppatori software. Traduci dall'inglese all'italiano naturale e scorrevole i titoli degli articoli forniti, mantenendo INVARIATI i termini tecnici informatici consolidati (es. hook, SSR, hydration, deadlock, zero-copy, runtime, crate, tree-shaking), i nomi propri di linguaggi, framework, librerie e gli identificatori di codice. Rispondi ESCLUSIVAMENTE con un oggetto JSON valido nella forma {\"translations\": [{\"id\": \"...\", \"translatedTitle\": \"...\"}]}.";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum TranslationStatus {
+    Pending,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct Article {
+pub struct UpstreamPost {
     pub id: String,
     pub title: String,
     pub url: String,
@@ -24,16 +37,51 @@ pub struct Article {
     pub comments_count: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Article {
+    pub id: String,
+    pub title: String,
+    pub translated_title: Option<String>,
+    pub translation_status: TranslationStatus,
+    pub url: String,
+    pub source_name: String,
+    pub source_icon_url: Option<String>,
+    pub published_at: DateTime<Utc>,
+    pub read_time_minutes: Option<i32>,
+    pub tags: Vec<String>,
+    pub upvotes_count: i32,
+    pub comments_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TitleTranslationInput {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum UpstreamError {
     Unauthorized,
     Unavailable(String),
 }
 
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 pub trait ExternalContentPort: Send + Sync {
-    fn fetch_for_you_feed(
+    fn fetch_for_you_feed(&self) -> BoxFuture<'_, Result<Vec<UpstreamPost>, UpstreamError>>;
+
+    fn translate_titles(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Article>, UpstreamError>> + Send + '_>>;
+        items: Vec<TitleTranslationInput>,
+    ) -> BoxFuture<'_, Result<HashMap<String, String>, UpstreamError>>;
 }
 
 #[derive(Clone)]
@@ -43,67 +91,135 @@ pub struct FakeExternalContentAdapter {
 
 #[derive(Clone)]
 struct FakeState {
-    response: Result<Vec<Article>, UpstreamError>,
-    delay: Duration,
+    feed_response: Result<Vec<UpstreamPost>, UpstreamError>,
+    feed_delay: Duration,
+    translations: Result<HashMap<String, String>, UpstreamError>,
+    translation_delay: Duration,
+    translated_ids_log: Vec<String>,
 }
 
 impl FakeExternalContentAdapter {
-    pub fn with_articles(articles: Vec<Article>) -> Self {
+    pub fn with_posts(posts: Vec<UpstreamPost>) -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState {
-                response: Ok(articles),
-                delay: Duration::ZERO,
+                feed_response: Ok(posts),
+                feed_delay: Duration::ZERO,
+                translations: Ok(HashMap::new()),
+                translation_delay: Duration::ZERO,
+                translated_ids_log: Vec::new(),
             })),
         }
     }
 
-    pub fn set_articles(&self, articles: Vec<Article>) {
+    pub fn set_posts(&self, posts: Vec<UpstreamPost>) {
         let mut guard = self.state.lock().expect("lock fake upstream");
-        guard.response = Ok(articles);
+        guard.feed_response = Ok(posts);
     }
 
     pub fn set_error(&self, err: UpstreamError) {
         let mut guard = self.state.lock().expect("lock fake upstream");
-        guard.response = Err(err);
+        guard.feed_response = Err(err);
     }
 
     pub fn set_delay(&self, delay: Duration) {
         let mut guard = self.state.lock().expect("lock fake upstream");
-        guard.delay = delay;
+        guard.feed_delay = delay;
+    }
+
+    pub fn set_translations(&self, translations: HashMap<String, String>) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.translations = Ok(translations);
+    }
+
+    pub fn set_translation_error(&self, err: UpstreamError) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.translations = Err(err);
+    }
+
+    pub fn set_translation_delay(&self, delay: Duration) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.translation_delay = delay;
+    }
+
+    pub fn take_translated_ids(&self) -> Vec<String> {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        std::mem::take(&mut guard.translated_ids_log)
     }
 }
 
 impl ExternalContentPort for FakeExternalContentAdapter {
-    fn fetch_for_you_feed(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Article>, UpstreamError>> + Send + '_>> {
-        let snapshot = self.state.lock().expect("lock fake upstream").clone();
+    fn fetch_for_you_feed(&self) -> BoxFuture<'_, Result<Vec<UpstreamPost>, UpstreamError>> {
+        let (delay, response) = {
+            let guard = self.state.lock().expect("lock fake upstream");
+            (guard.feed_delay, guard.feed_response.clone())
+        };
         Box::pin(async move {
-            if !snapshot.delay.is_zero() {
-                tokio::time::sleep(snapshot.delay).await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            snapshot.response
+            response
+        })
+    }
+
+    fn translate_titles(
+        &self,
+        items: Vec<TitleTranslationInput>,
+    ) -> BoxFuture<'_, Result<HashMap<String, String>, UpstreamError>> {
+        let (delay, configured) = {
+            let mut guard = self.state.lock().expect("lock fake upstream");
+            guard
+                .translated_ids_log
+                .extend(items.iter().map(|i| i.id.clone()));
+            (guard.translation_delay, guard.translations.clone())
+        };
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let map = configured?;
+            let mut out = HashMap::new();
+            for item in items {
+                if let Some(translated) = map.get(&item.id).or_else(|| map.get(&item.title)) {
+                    out.insert(item.id, translated.clone());
+                } else {
+                    out.insert(item.id, format!("[IT] {}", item.title));
+                }
+            }
+            Ok(out)
         })
     }
 }
 
-pub struct DailyDevHttpAdapter {
+pub struct HttpExternalContentAdapter {
     client: Client,
-    base_url: String,
-    token: String,
+    daily_dev_base_url: String,
+    daily_dev_token: String,
+    llm: Option<LlmConfig>,
 }
 
-impl DailyDevHttpAdapter {
-    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+impl HttpExternalContentAdapter {
+    pub fn new(daily_dev_base_url: impl Into<String>, daily_dev_token: impl Into<String>) -> Self {
+        Self::with_llm(daily_dev_base_url, daily_dev_token, None)
+    }
+
+    pub fn with_llm(
+        daily_dev_base_url: impl Into<String>,
+        daily_dev_token: impl Into<String>,
+        llm: Option<LlmConfig>,
+    ) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
             .user_agent("newsletter-dev/0.1")
             .build()
             .expect("build reqwest client");
         Self {
             client,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            token: token.into(),
+            daily_dev_base_url: daily_dev_base_url
+                .into()
+                .trim_end_matches('/')
+                .to_string(),
+            daily_dev_token: daily_dev_token.into(),
+            llm,
         }
     }
 }
@@ -139,6 +255,48 @@ struct DailyDevSource {
     image: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ChatCompletionResponse {
+    #[serde(default)]
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    message: ChatMessageContent,
+}
+
+#[derive(Deserialize)]
+struct ChatMessageContent {
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LlmBatchTranslations {
+    #[serde(default)]
+    translations: Vec<LlmTranslatedEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmTranslatedEntry {
+    id: String,
+    translated_title: String,
+}
+
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed);
+    without_open
+        .trim()
+        .strip_suffix("```")
+        .unwrap_or(without_open)
+        .trim()
+}
+
 fn is_external_publisher_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -153,17 +311,15 @@ fn is_external_publisher_url(url: &str) -> bool {
     host != "daily.dev" && !host.ends_with(".daily.dev")
 }
 
-impl ExternalContentPort for DailyDevHttpAdapter {
-    fn fetch_for_you_feed(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Article>, UpstreamError>> + Send + '_>> {
+impl ExternalContentPort for HttpExternalContentAdapter {
+    fn fetch_for_you_feed(&self) -> BoxFuture<'_, Result<Vec<UpstreamPost>, UpstreamError>> {
         Box::pin(async move {
-            let token = self.token.trim();
+            let token = self.daily_dev_token.trim();
             if token.is_empty() {
                 return Err(UpstreamError::Unauthorized);
             }
 
-            let endpoint = format!("{}/feeds/foryou?limit=24", self.base_url);
+            let endpoint = format!("{}/feeds/foryou?limit=24", self.daily_dev_base_url);
             let res = self
                 .client
                 .get(&endpoint)
@@ -187,7 +343,7 @@ impl ExternalContentPort for DailyDevHttpAdapter {
                 .await
                 .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
 
-            let articles = parsed
+            let posts = parsed
                 .data
                 .into_iter()
                 .filter(|item| is_external_publisher_url(&item.url))
@@ -196,7 +352,7 @@ impl ExternalContentPort for DailyDevHttpAdapter {
                         Some(src) => (src.name, src.image),
                         None => ("Fonte esterna".to_string(), None),
                     };
-                    Article {
+                    UpstreamPost {
                         id: item.id,
                         title: item.title,
                         url: item.url,
@@ -214,7 +370,94 @@ impl ExternalContentPort for DailyDevHttpAdapter {
                 })
                 .collect();
 
-            Ok(articles)
+            Ok(posts)
+        })
+    }
+
+    fn translate_titles(
+        &self,
+        items: Vec<TitleTranslationInput>,
+    ) -> BoxFuture<'_, Result<HashMap<String, String>, UpstreamError>> {
+        Box::pin(async move {
+            if items.is_empty() {
+                return Ok(HashMap::new());
+            }
+
+            let Some(llm) = &self.llm else {
+                return Err(UpstreamError::Unavailable(
+                    "LLM non configurato".to_string(),
+                ));
+            };
+            let api_key = llm.api_key.trim();
+            let base_url = llm.base_url.trim().trim_end_matches('/');
+            let model = llm.model.trim();
+            if api_key.is_empty() || base_url.is_empty() || model.is_empty() {
+                return Err(UpstreamError::Unavailable(
+                    "Configurazione LLM incompleta".to_string(),
+                ));
+            }
+
+            let user_payload = serde_json::to_string(&items)
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+            let endpoint = format!("{base_url}/chat/completions");
+
+            let res = self
+                .client
+                .post(&endpoint)
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .json(&json!({
+                    "model": model,
+                    "temperature": 0.2,
+                    "response_format": { "type": "json_object" },
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": TITLE_TRANSLATION_SYSTEM_PROMPT
+                        },
+                        {
+                            "role": "user",
+                            "content": user_payload
+                        }
+                    ]
+                }))
+                .send()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+
+            if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(UpstreamError::Unauthorized);
+            }
+            if !res.status().is_success() {
+                return Err(UpstreamError::Unavailable(format!(
+                    "LLM HTTP status {}",
+                    res.status()
+                )));
+            }
+
+            let completion: ChatCompletionResponse = res
+                .json()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+            let raw_content = completion
+                .choices
+                .first()
+                .and_then(|c| c.message.content.as_deref())
+                .ok_or_else(|| {
+                    UpstreamError::Unavailable("Risposta LLM priva di contenuto".to_string())
+                })?;
+
+            let cleaned = strip_markdown_json_fence(raw_content);
+            let batch: LlmBatchTranslations = serde_json::from_str(cleaned)
+                .map_err(|e| UpstreamError::Unavailable(format!("JSON LLM non valido: {e}")))?;
+
+            let mut out = HashMap::with_capacity(batch.translations.len());
+            for entry in batch.translations {
+                let text = entry.translated_title.trim();
+                if !text.is_empty() {
+                    out.insert(entry.id, text.to_string());
+                }
+            }
+            Ok(out)
         })
     }
 }

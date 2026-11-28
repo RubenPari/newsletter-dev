@@ -8,6 +8,11 @@ const props = defineProps<{
 }>();
 
 const iconFailed = ref(false);
+const displayTitle = computed(() =>
+  props.article.translationStatus === "ready" && props.article.translatedTitle
+    ? props.article.translatedTitle
+    : props.article.title,
+);
 const relativeDate = computed(() =>
   formatRelativeDateIt(props.article.publishedAt),
 );
@@ -47,6 +52,20 @@ const sourceInitial = computed(
         <span class="meta-sep" aria-hidden="true">·</span>
         <span class="meta-item">{{ readTime }}</span>
       </template>
+
+      <span
+        v-if="article.translationStatus === 'pending'"
+        class="translation-status is-pending"
+        aria-live="polite"
+      >
+        Traduzione in corso…
+      </span>
+      <span
+        v-else-if="article.translationStatus === 'failed'"
+        class="translation-status is-failed"
+      >
+        Traduzione non disponibile
+      </span>
     </div>
 
     <div class="card-heading-row">
@@ -57,7 +76,7 @@ const sourceInitial = computed(
           rel="noopener noreferrer"
           class="title-link"
         >
-          {{ article.title }}
+          {{ displayTitle }}
         </a>
       </h2>
 
@@ -66,7 +85,7 @@ const sourceInitial = computed(
         target="_blank"
         rel="noopener noreferrer"
         class="direct-source-btn"
-        :aria-label="`Apri articolo originale: ${article.title}`"
+        :aria-label="`Apri articolo originale: ${displayTitle}`"
         title="Apri fonte originale"
       >
         <span aria-hidden="true">↗</span>
@@ -149,6 +168,24 @@ const sourceInitial = computed(
   justify-content: center;
   font-size: 0.7rem;
   font-weight: 700;
+}
+
+.translation-status {
+  margin-left: auto;
+  font-size: 0.75rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+}
+
+.translation-status.is-pending {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.translation-status.is-failed {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
 }
 
 .card-heading-row {
