@@ -692,18 +692,18 @@ async fn two_phase_translation_returns_immediately_skips_cached_ids_and_degrades
 }
 
 #[tokio::test]
-async fn openai_compatible_llm_adapter_translates_batch_and_preserves_technical_jargon_prompt() {
+async fn litellm_proxy_adapter_translates_batch_and_preserves_technical_jargon_prompt() {
     let llm_server = Router::new().route(
-        "/chat/completions",
+        "/v1/chat/completions",
         post(|headers: HeaderMap, Json(payload): Json<Value>| async move {
             let auth = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default();
-            if auth != "Bearer sk-llm-secret" {
+            if auth != "Bearer sk-litellm-local-dev" {
                 return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
             }
-            assert_eq!(payload["model"], json!("gemini-2.5-flash"));
+            assert_eq!(payload["model"], json!("translator"));
             let sys_prompt = payload["messages"][0]["content"]
                 .as_str()
                 .unwrap_or_default();
@@ -738,9 +738,9 @@ async fn openai_compatible_llm_adapter_translates_batch_and_preserves_technical_
         "http://127.0.0.1:9",
         "dda_unused",
         Some(LlmConfig {
-            base_url: format!("http://{addr}"),
-            api_key: "sk-llm-secret".to_string(),
-            model: "gemini-2.5-flash".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-litellm-local-dev".to_string(),
+            model: "translator".to_string(),
         }),
     );
 

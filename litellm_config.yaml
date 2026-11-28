@@ -1,0 +1,11 @@
+model_list:
+  - model_name: translator
+    litellm_params:
+      # Su Google AI Studio usa GEMINI_API_KEY; su Cloud Run con IAM puoi passare a vertex_ai/gemini-2.5-flash
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+
+litellm_settings:
+  drop_params: true
+  num_retries: 2
+  request_timeout: 20

@@ -13,13 +13,15 @@ fn require_non_empty_env(name: &str) -> String {
 }
 
 fn load_llm_config() -> Option<LlmConfig> {
-    let api_key = std::env::var("LLM_API_KEY").ok()?;
+    let api_key = std::env::var("LLM_API_KEY")
+        .or_else(|_| std::env::var("LITELLM_MASTER_KEY"))
+        .ok()?;
     if api_key.trim().is_empty() {
         return None;
     }
     let base_url = std::env::var("LLM_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-    let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".to_string());
+        .unwrap_or_else(|_| "http://127.0.0.1:4000/v1".to_string());
+    let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "translator".to_string());
     Some(LlmConfig {
         base_url,
         api_key,
