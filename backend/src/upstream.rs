@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use reqwest::{Client, StatusCode, header};
+use reqwest::{Client, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::FromRow;
@@ -20,6 +20,40 @@ pub enum TranslationStatus {
     Pending,
     Ready,
     Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FeedSource {
+    ForYou,
+    Popular,
+    Discussed,
+    Tag(String),
+    Search(String),
+}
+
+impl FeedSource {
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::ForYou => "foryou".to_string(),
+            Self::Popular => "popular".to_string(),
+            Self::Discussed => "discussed".to_string(),
+            Self::Tag(tag) => format!("tag:{tag}"),
+            Self::Search(query) => format!("search:{query}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FeedQuery {
+    pub source: FeedSource,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedPage {
+    pub posts: Vec<UpstreamPost>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,7 +110,7 @@ pub enum UpstreamError {
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait ExternalContentPort: Send + Sync {
-    fn fetch_for_you_feed(&self) -> BoxFuture<'_, Result<Vec<UpstreamPost>, UpstreamError>>;
+    fn fetch_feed(&self, query: FeedQuery) -> BoxFuture<'_, Result<FeedPage, UpstreamError>>;
 
     fn translate_titles(
         &self,
@@ -91,7 +125,8 @@ pub struct FakeExternalContentAdapter {
 
 #[derive(Clone)]
 struct FakeState {
-    feed_response: Result<Vec<UpstreamPost>, UpstreamError>,
+    pages: HashMap<String, FeedPage>,
+    feed_error: Option<UpstreamError>,
     feed_delay: Duration,
     translations: Result<HashMap<String, String>, UpstreamError>,
     translation_delay: Duration,
@@ -100,9 +135,18 @@ struct FakeState {
 
 impl FakeExternalContentAdapter {
     pub fn with_posts(posts: Vec<UpstreamPost>) -> Self {
+        let mut pages = HashMap::new();
+        pages.insert(
+            "foryou".to_string(),
+            FeedPage {
+                posts,
+                next_cursor: None,
+            },
+        );
         Self {
             state: Arc::new(Mutex::new(FakeState {
-                feed_response: Ok(posts),
+                pages,
+                feed_error: None,
                 feed_delay: Duration::ZERO,
                 translations: Ok(HashMap::new()),
                 translation_delay: Duration::ZERO,
@@ -113,12 +157,25 @@ impl FakeExternalContentAdapter {
 
     pub fn set_posts(&self, posts: Vec<UpstreamPost>) {
         let mut guard = self.state.lock().expect("lock fake upstream");
-        guard.feed_response = Ok(posts);
+        guard.feed_error = None;
+        guard.pages.insert(
+            "foryou".to_string(),
+            FeedPage {
+                posts,
+                next_cursor: None,
+            },
+        );
+    }
+
+    pub fn set_pages(&self, pages: HashMap<String, FeedPage>) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.feed_error = None;
+        guard.pages = pages;
     }
 
     pub fn set_error(&self, err: UpstreamError) {
         let mut guard = self.state.lock().expect("lock fake upstream");
-        guard.feed_response = Err(err);
+        guard.feed_error = Some(err);
     }
 
     pub fn set_delay(&self, delay: Duration) {
@@ -147,17 +204,37 @@ impl FakeExternalContentAdapter {
     }
 }
 
+fn fake_query_key(query: &FeedQuery) -> String {
+    let base = query.source.cache_key();
+    match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+        Some(c) => format!("{base}@{c}"),
+        None => base,
+    }
+}
+
 impl ExternalContentPort for FakeExternalContentAdapter {
-    fn fetch_for_you_feed(&self) -> BoxFuture<'_, Result<Vec<UpstreamPost>, UpstreamError>> {
-        let (delay, response) = {
+    fn fetch_feed(&self, query: FeedQuery) -> BoxFuture<'_, Result<FeedPage, UpstreamError>> {
+        let (delay, outcome) = {
             let guard = self.state.lock().expect("lock fake upstream");
-            (guard.feed_delay, guard.feed_response.clone())
+            let res = if let Some(err) = &guard.feed_error {
+                Err(err.clone())
+            } else {
+                Ok(guard
+                    .pages
+                    .get(&fake_query_key(&query))
+                    .cloned()
+                    .unwrap_or(FeedPage {
+                        posts: Vec::new(),
+                        next_cursor: None,
+                    }))
+            };
+            (guard.feed_delay, res)
         };
         Box::pin(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            response
+            outcome
         })
     }
 
@@ -228,6 +305,15 @@ impl HttpExternalContentAdapter {
 struct DailyDevFeedResponse {
     #[serde(default)]
     data: Vec<DailyDevPostItem>,
+    pagination: Option<DailyDevPagination>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyDevPagination {
+    #[serde(default)]
+    has_next_page: bool,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -302,7 +388,7 @@ fn is_external_publisher_url(url: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+    let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
     let Some(host) = parsed.host_str() else {
@@ -311,18 +397,62 @@ fn is_external_publisher_url(url: &str) -> bool {
     host != "daily.dev" && !host.ends_with(".daily.dev")
 }
 
+impl HttpExternalContentAdapter {
+    fn build_feed_url(&self, query: &FeedQuery) -> Result<Url, UpstreamError> {
+        let mut url = Url::parse(&self.daily_dev_base_url)
+            .map_err(|e| UpstreamError::Unavailable(format!("URL base non valido: {e}")))?;
+
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| {
+                UpstreamError::Unavailable("URL base non supporta segmenti".to_string())
+            })?;
+            segments.pop_if_empty();
+            match &query.source {
+                FeedSource::ForYou => {
+                    segments.extend(["feeds", "foryou"]);
+                }
+                FeedSource::Popular => {
+                    segments.extend(["feeds", "popular"]);
+                }
+                FeedSource::Discussed => {
+                    segments.extend(["feeds", "discussed"]);
+                }
+                FeedSource::Tag(tag) => {
+                    segments.extend(["feeds", "tag", tag.as_str()]);
+                }
+                FeedSource::Search(_) => {
+                    segments.extend(["search", "posts"]);
+                }
+            }
+        }
+
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let FeedSource::Search(q) = &query.source {
+                pairs.append_pair("q", q);
+            }
+            pairs.append_pair("limit", "24");
+            if let Some(cursor) = query.cursor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                pairs.append_pair("cursor", cursor);
+            }
+        }
+
+        Ok(url)
+    }
+}
+
 impl ExternalContentPort for HttpExternalContentAdapter {
-    fn fetch_for_you_feed(&self) -> BoxFuture<'_, Result<Vec<UpstreamPost>, UpstreamError>> {
+    fn fetch_feed(&self, query: FeedQuery) -> BoxFuture<'_, Result<FeedPage, UpstreamError>> {
         Box::pin(async move {
             let token = self.daily_dev_token.trim();
             if token.is_empty() {
                 return Err(UpstreamError::Unauthorized);
             }
 
-            let endpoint = format!("{}/feeds/foryou?limit=24", self.daily_dev_base_url);
+            let endpoint = self.build_feed_url(&query)?;
             let res = self
                 .client
-                .get(&endpoint)
+                .get(endpoint)
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .send()
                 .await
@@ -370,7 +500,13 @@ impl ExternalContentPort for HttpExternalContentAdapter {
                 })
                 .collect();
 
-            Ok(posts)
+            let next_cursor = parsed.pagination.and_then(|p| {
+                p.cursor
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| p.has_next_page && !c.is_empty())
+            });
+
+            Ok(FeedPage { posts, next_cursor })
         })
     }
 

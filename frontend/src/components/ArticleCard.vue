@@ -5,6 +5,11 @@ import { formatReadTimeIt, formatRelativeDateIt } from "../format";
 
 const props = defineProps<{
   article: Article;
+  activeTag?: string | null;
+}>();
+
+const emit = defineEmits<{
+  selectTag: [tag: string];
 }>();
 
 const iconFailed = ref(false);
@@ -94,8 +99,16 @@ const sourceInitial = computed(
 
     <div class="card-footer">
       <ul v-if="article.tags.length > 0" class="tag-list" aria-label="Tag">
-        <li v-for="tag in article.tags" :key="tag" class="tag-pill">
-          #{{ tag }}
+        <li v-for="tag in article.tags" :key="tag">
+          <button
+            type="button"
+            class="tag-pill"
+            :class="{ 'is-active': activeTag === tag }"
+            :aria-pressed="activeTag === tag"
+            @click="emit('selectTag', tag)"
+          >
+            #{{ tag }}
+          </button>
         </li>
       </ul>
 
@@ -256,11 +269,29 @@ const sourceInitial = computed(
 }
 
 .tag-pill {
+  border: 1px solid transparent;
   font-size: 0.78rem;
-  padding: 0.15rem 0.55rem;
+  padding: 0.18rem 0.6rem;
   border-radius: 999px;
   background: var(--bg-subtle);
   color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.tag-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tag-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .counters {

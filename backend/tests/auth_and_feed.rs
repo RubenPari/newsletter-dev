@@ -8,9 +8,9 @@ use axum::{
 use chrono::{TimeZone, Utc};
 use http_body_util::BodyExt;
 use newsletter_dev_backend::{
-    AppState, AuthConfig, ExternalContentPort, FakeExternalContentAdapter,
-    HttpExternalContentAdapter, LlmConfig, TitleTranslationInput, UpstreamError, UpstreamPost,
-    build_app, run_migrations,
+    AppState, AuthConfig, ExternalContentPort, FakeExternalContentAdapter, FeedPage, FeedQuery,
+    FeedSource, HttpExternalContentAdapter, LlmConfig, TitleTranslationInput, UpstreamError,
+    UpstreamPost, build_app, run_migrations,
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, PgConnection, PgPool, postgres::PgPoolOptions};
@@ -492,10 +492,14 @@ async fn http_adapter_parses_official_openapi_payload_and_skips_non_external_url
     });
 
     let adapter = HttpExternalContentAdapter::new(format!("http://{addr}"), "dda_test_token_123");
-    let posts = adapter
-        .fetch_for_you_feed()
+    let page = adapter
+        .fetch_feed(FeedQuery {
+            source: FeedSource::ForYou,
+            cursor: None,
+        })
         .await
         .expect("fetch from stub daily.dev server");
+    let posts = page.posts;
 
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].id, "dd-99");
@@ -828,4 +832,385 @@ async fn litellm_proxy_adapter_translates_batch_and_preserves_technical_jargon_p
         result.get("a1").map(String::as_str),
         Some("Evitare i deadlock nei hook di React con SSR")
     );
+}
+
+#[tokio::test]
+async fn feeds_popular_discussed_tag_search_and_cursor_pagination_share_translation_cache() {
+    let test_db = TestDatabase::create().await;
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![]));
+    fake.set_pages(HashMap::from([
+        (
+            "foryou".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-shared",
+                    "Async Rust without Deadlocks",
+                    "https://example.com/async-rust",
+                )],
+                next_cursor: Some("cur-2".to_string()),
+            },
+        ),
+        (
+            "foryou@cur-2".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-page2",
+                    "Understanding Zero-Copy Buffers",
+                    "https://example.com/zero-copy",
+                )],
+                next_cursor: None,
+            },
+        ),
+        (
+            "popular".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-shared",
+                    "Async Rust without Deadlocks",
+                    "https://example.com/async-rust",
+                )],
+                next_cursor: Some("pop-cur-2".to_string()),
+            },
+        ),
+        (
+            "popular@pop-cur-2".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-pop2",
+                    "Linux io_uring in Practice",
+                    "https://example.com/io-uring",
+                )],
+                next_cursor: None,
+            },
+        ),
+        (
+            "discussed".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-disc",
+                    "Why PostgreSQL Wins in 2026",
+                    "https://example.com/pg-2026",
+                )],
+                next_cursor: None,
+            },
+        ),
+        (
+            "tag:rust".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-shared",
+                    "Async Rust without Deadlocks",
+                    "https://example.com/async-rust",
+                )],
+                next_cursor: None,
+            },
+        ),
+        (
+            "search:vacuum".to_string(),
+            FeedPage {
+                posts: vec![sample_post(
+                    "p-search",
+                    "PostgreSQL Vacuum Internals",
+                    "https://example.com/pg-vacuum",
+                )],
+                next_cursor: None,
+            },
+        ),
+    ]));
+    fake.set_translations(HashMap::from([
+        (
+            "p-shared".to_string(),
+            "Rust asincrono senza deadlock".to_string(),
+        ),
+        (
+            "p-page2".to_string(),
+            "Comprendere i buffer zero-copy".to_string(),
+        ),
+        (
+            "p-disc".to_string(),
+            "Perché PostgreSQL vince nel 2026".to_string(),
+        ),
+        (
+            "p-search".to_string(),
+            "Funzionamento interno del vacuum in PostgreSQL".to_string(),
+        ),
+    ]));
+
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake.clone(),
+    ));
+    let cookie = login_cookie(&app).await;
+
+    // 1. First page of Per te exposes nextCursor and translates p-shared
+    let fy_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/foryou")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fy_res.status(), StatusCode::OK);
+    let fy_body: Value =
+        serde_json::from_slice(&fy_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(fy_body["nextCursor"], json!("cur-2"));
+
+    // Cached reload of Per te preserves nextCursor
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = fake.take_translated_ids();
+    let fy_cached = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/foryou")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let fy_cached_body: Value = serde_json::from_slice(
+        &fy_cached.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(fy_cached_body["nextCursor"], json!("cur-2"));
+    assert_eq!(
+        fy_cached_body["articles"][0]["translatedTitle"],
+        json!("Rust asincrono senza deadlock")
+    );
+
+    // 2. Cursor page 2 loads p-page2 with nextCursor = null
+    let p2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/foryou?cursor=cur-2")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2_res.status(), StatusCode::OK);
+    let p2_body: Value =
+        serde_json::from_slice(&p2_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(p2_body["articles"][0]["id"], json!("p-page2"));
+    assert_eq!(p2_body["nextCursor"], Value::Null);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fake.take_translated_ids(), vec!["p-page2"]);
+
+    // 3. Popolari and Tag "rust" immediately reuse cached translation of p-shared without calling LLM
+    for uri in ["/api/feeds/popular", "/api/feeds/tag/rust"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "failed for {uri}");
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["articles"][0]["translationStatus"], json!("ready"));
+        assert_eq!(
+            body["articles"][0]["translatedTitle"],
+            json!("Rust asincrono senza deadlock")
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        fake.take_translated_ids().is_empty(),
+        "shared cached article in popular/tag must not re-invoke LLM"
+    );
+
+    // Cursor pagination & explicit POST refresh also work on non-foryou views
+    let pop_p2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/popular?cursor=pop-cur-2")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pop_p2.status(), StatusCode::OK);
+    let pop_p2_body: Value =
+        serde_json::from_slice(&pop_p2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pop_p2_body["articles"][0]["id"], json!("p-pop2"));
+
+    for refresh_uri in [
+        "/api/feeds/popular/refresh",
+        "/api/feeds/discussed/refresh",
+        "/api/feeds/tag/rust/refresh",
+        "/api/search/posts/refresh?q=vacuum",
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(refresh_uri)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "refresh failed on {refresh_uri}");
+    }
+
+    // 4. Discussed and Search work and enqueue translations for new items
+    let disc_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/discussed")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disc_res.status(), StatusCode::OK);
+
+    let search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search/posts?q=vacuum")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_res.status(), StatusCode::OK);
+    let search_body: Value = serde_json::from_slice(
+        &search_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(search_body["articles"][0]["id"], json!("p-search"));
+
+    // Empty search returns empty list cleanly
+    let empty_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search/posts?q=inesistente")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_res.status(), StatusCode::OK);
+    let empty_body: Value = serde_json::from_slice(
+        &empty_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(empty_body["articles"], json!([]));
+
+    // Unknown feed kind -> 404
+    let invalid_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/sconosciuto")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_res.status(), StatusCode::NOT_FOUND);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    test_db.cleanup().await;
+}
+
+#[tokio::test]
+async fn http_adapter_requests_popular_discussed_tag_search_and_cursor_endpoints() {
+    let stub = Router::new().fallback(|req: Request<Body>| async move {
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_default();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "data": [
+                    {
+                        "id": path_and_query,
+                        "title": "Stub Title",
+                        "url": "https://example.com/article",
+                        "createdAt": "2026-11-29T10:00:00.000Z",
+                        "tags": ["rust"],
+                        "numUpvotes": 10,
+                        "numComments": 1
+                    }
+                ],
+                "pagination": {
+                    "hasNextPage": true,
+                    "cursor": "next-cur-99"
+                }
+            })),
+        )
+            .into_response()
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, stub).await.unwrap();
+    });
+
+    let adapter = HttpExternalContentAdapter::new(format!("http://{addr}/public/v1"), "dda_tok");
+
+    let cases = [
+        (
+            FeedQuery {
+                source: FeedSource::Popular,
+                cursor: Some("c1".into()),
+            },
+            "/public/v1/feeds/popular?limit=24&cursor=c1",
+        ),
+        (
+            FeedQuery {
+                source: FeedSource::Discussed,
+                cursor: None,
+            },
+            "/public/v1/feeds/discussed?limit=24",
+        ),
+        (
+            FeedQuery {
+                source: FeedSource::Tag("c#".into()),
+                cursor: None,
+            },
+            "/public/v1/feeds/tag/c%23?limit=24",
+        ),
+        (
+            FeedQuery {
+                source: FeedSource::Search("zero copy".into()),
+                cursor: Some("c2".into()),
+            },
+            "/public/v1/search/posts?q=zero+copy&limit=24&cursor=c2",
+        ),
+    ];
+
+    for (query, expected_uri) in cases {
+        let page = adapter.fetch_feed(query).await.unwrap();
+        assert_eq!(page.posts[0].id, expected_uri);
+        assert_eq!(page.next_cursor.as_deref(), Some("next-cur-99"));
+    }
 }

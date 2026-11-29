@@ -21,8 +21,9 @@ use std::{
 
 pub use auth::AuthConfig;
 pub use upstream::{
-    Article, ExternalContentPort, FakeExternalContentAdapter, HttpExternalContentAdapter,
-    LlmConfig, TitleTranslationInput, TranslationStatus, UpstreamError, UpstreamPost,
+    Article, ExternalContentPort, FakeExternalContentAdapter, FeedPage, FeedQuery, FeedSource,
+    HttpExternalContentAdapter, LlmConfig, TitleTranslationInput, TranslationStatus, UpstreamError,
+    UpstreamPost,
 };
 
 #[derive(Clone)]
@@ -93,6 +94,17 @@ pub fn build_app(state: AppState) -> Router {
     let feed_routes = Router::new()
         .route("/api/feeds/foryou", get(feed::get_for_you_feed))
         .route("/api/feeds/foryou/refresh", post(feed::refresh_for_you_feed))
+        .route("/api/feeds/popular", get(feed::get_popular_feed))
+        .route("/api/feeds/popular/refresh", post(feed::refresh_popular_feed))
+        .route("/api/feeds/discussed", get(feed::get_discussed_feed))
+        .route(
+            "/api/feeds/discussed/refresh",
+            post(feed::refresh_discussed_feed),
+        )
+        .route("/api/feeds/tag/{tag}", get(feed::get_tag_feed))
+        .route("/api/feeds/tag/{tag}/refresh", post(feed::refresh_tag_feed))
+        .route("/api/search/posts", get(feed::search_posts))
+        .route("/api/search/posts/refresh", post(feed::refresh_search_posts))
         .route(
             "/api/articles/translations",
             post(feed::poll_article_translations),

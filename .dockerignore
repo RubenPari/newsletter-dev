@@ -1,5 +1,7 @@
 .git
 .github
+.idea
+skills
 .pnpm-store
 .env
 .env.*

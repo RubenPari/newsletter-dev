@@ -1,4 +1,10 @@
 export type TranslationStatus = "pending" | "ready" | "failed";
+export type FeedView = "foryou" | "popular" | "discussed";
+
+export type FeedFilter =
+  | { kind: "view"; view: FeedView }
+  | { kind: "tag"; tag: string }
+  | { kind: "search"; query: string };
 
 export interface Article {
   id: string;
@@ -23,6 +29,7 @@ export interface ArticleTranslationState {
 
 export interface FeedResponse {
   articles: Article[];
+  nextCursor: string | null;
   fetchedAt: string;
 }
 
@@ -100,11 +107,49 @@ export async function loginWithPasscode(passcode: string): Promise<void> {
   }
 }
 
-export async function fetchForYouFeed(refresh = false): Promise<FeedResponse> {
-  const endpoint = refresh ? "/api/feeds/foryou/refresh" : "/api/feeds/foryou";
+function buildFeedEndpoint(
+  filter: FeedFilter,
+  cursor: string | null | undefined,
+  refresh: boolean,
+): { url: string; method: "GET" | "POST" } {
+  const isRefresh = refresh && !cursor;
+  const method = isRefresh ? "POST" : "GET";
+  const params = new URLSearchParams();
+
+  let path: string;
+  switch (filter.kind) {
+    case "view":
+      path = `/api/feeds/${filter.view}${isRefresh ? "/refresh" : ""}`;
+      break;
+    case "tag":
+      path = `/api/feeds/tag/${encodeURIComponent(filter.tag)}${isRefresh ? "/refresh" : ""}`;
+      break;
+    case "search":
+      path = `/api/search/posts${isRefresh ? "/refresh" : ""}`;
+      params.set("q", filter.query);
+      break;
+  }
+
+  if (cursor) {
+    params.set("cursor", cursor);
+  }
+
+  const qs = params.toString();
+  return { url: qs ? `${path}?${qs}` : path, method };
+}
+
+export async function fetchFeed(
+  filter: FeedFilter,
+  options: { cursor?: string | null; refresh?: boolean } = {},
+): Promise<FeedResponse> {
+  const { url, method } = buildFeedEndpoint(
+    filter,
+    options.cursor,
+    Boolean(options.refresh),
+  );
   const res = await authenticatedFetch(
-    endpoint,
-    { method: refresh ? "POST" : "GET" },
+    url,
+    { method },
     "Impossibile recuperare le notizie da daily.dev in questo momento. Riprova tra poco.",
   );
   return (await res.json()) as FeedResponse;

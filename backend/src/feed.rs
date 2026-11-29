@@ -1,10 +1,13 @@
 use crate::{
     AppState,
-    upstream::{Article, TitleTranslationInput, TranslationStatus, UpstreamError, UpstreamPost},
+    upstream::{
+        Article, FeedQuery, FeedSource, TitleTranslationInput, TranslationStatus, UpstreamError,
+        UpstreamPost,
+    },
 };
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -17,7 +20,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const FOR_YOU_FEED_KEY: &str = "foryou";
 const SNAPSHOT_TTL_MINUTES: i64 = 5;
 const MAX_POLL_IDS: usize = 100;
 
@@ -25,7 +27,24 @@ const MAX_POLL_IDS: usize = 100;
 #[serde(rename_all = "camelCase")]
 pub struct FeedResponse {
     pub articles: Vec<Article>,
+    pub next_cursor: Option<String>,
     pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct CursorParams {
+    pub cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SearchParams {
+    pub q: Option<String>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SearchQueryOnly {
+    pub q: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,10 +68,9 @@ pub struct TranslationsPollResponse {
 }
 
 #[derive(FromRow)]
-struct SnapshotRow {
-    #[sqlx(flatten)]
-    article: Article,
-    snapshot_fetched_at: DateTime<Utc>,
+struct SnapshotMetaRow {
+    next_cursor: Option<String>,
+    fetched_at: DateTime<Utc>,
 }
 
 struct InFlightGuard {
@@ -70,24 +88,91 @@ impl Drop for InFlightGuard {
     }
 }
 
-pub async fn get_for_you_feed(State(state): State<AppState>) -> Response {
-    match load_fresh_snapshot(&state.db, FOR_YOU_FEED_KEY).await {
-        Ok(Some(feed)) => {
-            spawn_pending_translations(&state, &feed.articles);
-            return (StatusCode::OK, Json(feed)).into_response();
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::error!(?err, "failed reading cached snapshot from PostgreSQL");
-            return internal_db_error();
-        }
-    }
-
-    fetch_and_persist_for_you(&state).await
+pub async fn get_for_you_feed(
+    State(state): State<AppState>,
+    Query(params): Query<CursorParams>,
+) -> Response {
+    serve_feed(&state, FeedSource::ForYou, params.cursor, false).await
 }
 
 pub async fn refresh_for_you_feed(State(state): State<AppState>) -> Response {
-    fetch_and_persist_for_you(&state).await
+    serve_feed(&state, FeedSource::ForYou, None, true).await
+}
+
+pub async fn get_popular_feed(
+    State(state): State<AppState>,
+    Query(params): Query<CursorParams>,
+) -> Response {
+    serve_feed(&state, FeedSource::Popular, params.cursor, false).await
+}
+
+pub async fn refresh_popular_feed(State(state): State<AppState>) -> Response {
+    serve_feed(&state, FeedSource::Popular, None, true).await
+}
+
+pub async fn get_discussed_feed(
+    State(state): State<AppState>,
+    Query(params): Query<CursorParams>,
+) -> Response {
+    serve_feed(&state, FeedSource::Discussed, params.cursor, false).await
+}
+
+pub async fn refresh_discussed_feed(State(state): State<AppState>) -> Response {
+    serve_feed(&state, FeedSource::Discussed, None, true).await
+}
+
+fn parse_tag_source(raw: &str) -> Result<FeedSource, &'static str> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("Specifica un tag valido.");
+    }
+    Ok(FeedSource::Tag(clean.to_string()))
+}
+
+fn parse_search_source(raw: Option<String>) -> Result<FeedSource, &'static str> {
+    let clean = raw.unwrap_or_default().trim().to_string();
+    if clean.is_empty() {
+        return Err("Inserisci una parola chiave per la ricerca.");
+    }
+    Ok(FeedSource::Search(clean))
+}
+
+pub async fn get_tag_feed(
+    State(state): State<AppState>,
+    Path(tag): Path<String>,
+    Query(params): Query<CursorParams>,
+) -> Response {
+    match parse_tag_source(&tag) {
+        Ok(source) => serve_feed(&state, source, params.cursor, false).await,
+        Err(msg) => bad_request(msg),
+    }
+}
+
+pub async fn refresh_tag_feed(State(state): State<AppState>, Path(tag): Path<String>) -> Response {
+    match parse_tag_source(&tag) {
+        Ok(source) => serve_feed(&state, source, None, true).await,
+        Err(msg) => bad_request(msg),
+    }
+}
+
+pub async fn search_posts(
+    State(state): State<AppState>,
+    Query(params): Query<SearchParams>,
+) -> Response {
+    match parse_search_source(params.q) {
+        Ok(source) => serve_feed(&state, source, params.cursor, false).await,
+        Err(msg) => bad_request(msg),
+    }
+}
+
+pub async fn refresh_search_posts(
+    State(state): State<AppState>,
+    Query(params): Query<SearchQueryOnly>,
+) -> Response {
+    match parse_search_source(params.q) {
+        Ok(source) => serve_feed(&state, source, None, true).await,
+        Err(msg) => bad_request(msg),
+    }
 }
 
 pub async fn poll_article_translations(
@@ -124,9 +209,40 @@ pub async fn poll_article_translations(
     }
 }
 
-async fn fetch_and_persist_for_you(state: &AppState) -> Response {
-    let posts = match state.upstream.fetch_for_you_feed().await {
-        Ok(posts) => posts,
+async fn serve_feed(
+    state: &AppState,
+    source: FeedSource,
+    cursor: Option<String>,
+    force_refresh: bool,
+) -> Response {
+    let clean_cursor = cursor
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+    let feed_key = source.cache_key();
+
+    if clean_cursor.is_none() && !force_refresh {
+        match load_fresh_snapshot(&state.db, &feed_key).await {
+            Ok(Some(feed)) => {
+                spawn_pending_translations(state, &feed.articles);
+                return (StatusCode::OK, Json(feed)).into_response();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(?err, "failed reading cached snapshot from PostgreSQL");
+                return internal_db_error();
+            }
+        }
+    }
+
+    let page = match state
+        .upstream
+        .fetch_feed(FeedQuery {
+            source,
+            cursor: clean_cursor.clone(),
+        })
+        .await
+    {
+        Ok(page) => page,
         Err(UpstreamError::Unauthorized) => {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -149,26 +265,26 @@ async fn fetch_and_persist_for_you(state: &AppState) -> Response {
     };
 
     let now = Utc::now();
-    if let Err(err) = persist_snapshot(&state.db, FOR_YOU_FEED_KEY, &posts, now).await {
-        tracing::error!(?err, "failed persisting feed snapshot in PostgreSQL");
-        return internal_db_error();
-    }
+    let persisted = if clean_cursor.is_none() {
+        persist_first_page_snapshot(
+            &state.db,
+            &feed_key,
+            &page.posts,
+            page.next_cursor.as_deref(),
+            now,
+        )
+        .await
+    } else {
+        persist_cursor_page_articles(&state.db, &page.posts, page.next_cursor, now).await
+    };
 
-    match load_fresh_snapshot(&state.db, FOR_YOU_FEED_KEY).await {
-        Ok(Some(feed)) => {
+    match persisted {
+        Ok(feed) => {
             spawn_pending_translations(state, &feed.articles);
             (StatusCode::OK, Json(feed)).into_response()
         }
-        Ok(None) => (
-            StatusCode::OK,
-            Json(FeedResponse {
-                articles: vec![],
-                fetched_at: now,
-            }),
-        )
-            .into_response(),
         Err(err) => {
-            tracing::error!(?err, "failed reloading snapshot from PostgreSQL");
+            tracing::error!(?err, "failed persisting feed articles in PostgreSQL");
             internal_db_error()
         }
     }
@@ -315,7 +431,26 @@ async fn load_fresh_snapshot(
     pool: &PgPool,
     feed_key: &str,
 ) -> Result<Option<FeedResponse>, sqlx::Error> {
-    let rows: Vec<SnapshotRow> = sqlx::query_as(
+    let meta: Option<SnapshotMetaRow> = sqlx::query_as(
+        r#"
+        select next_cursor, fetched_at
+        from feed_snapshot_meta
+        where feed_key = $1
+        "#,
+    )
+    .bind(feed_key)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+
+    if Utc::now() - meta.fetched_at > Duration::minutes(SNAPSHOT_TTL_MINUTES) {
+        return Ok(None);
+    }
+
+    let articles: Vec<Article> = sqlx::query_as(
         r#"
         select
             a.id,
@@ -329,8 +464,7 @@ async fn load_fresh_snapshot(
             a.read_time_minutes,
             a.tags,
             a.upvotes_count,
-            a.comments_count,
-            fs.fetched_at as snapshot_fetched_at
+            a.comments_count
         from feed_snapshots fs
         inner join articles a on a.id = fs.article_id
         where fs.feed_key = $1
@@ -341,30 +475,18 @@ async fn load_fresh_snapshot(
     .fetch_all(pool)
     .await?;
 
-    let Some(first) = rows.first() else {
-        return Ok(None);
-    };
-
-    let fetched_at = first.snapshot_fetched_at;
-    if Utc::now() - fetched_at > Duration::minutes(SNAPSHOT_TTL_MINUTES) {
-        return Ok(None);
-    }
-
-    let articles = rows.into_iter().map(|row| row.article).collect();
     Ok(Some(FeedResponse {
         articles,
-        fetched_at,
+        next_cursor: meta.next_cursor,
+        fetched_at: meta.fetched_at,
     }))
 }
 
-async fn persist_snapshot(
-    pool: &PgPool,
-    feed_key: &str,
+async fn upsert_posts_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     posts: &[UpstreamPost],
     fetched_at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-
     for post in posts {
         sqlx::query(
             r#"
@@ -416,32 +538,132 @@ async fn persist_snapshot(
         .bind(post.upvotes_count)
         .bind(post.comments_count)
         .bind(fetched_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
+    Ok(())
+}
+
+async fn persist_first_page_snapshot(
+    pool: &PgPool,
+    feed_key: &str,
+    posts: &[UpstreamPost],
+    next_cursor: Option<&str>,
+    fetched_at: DateTime<Utc>,
+) -> Result<FeedResponse, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    upsert_posts_tx(&mut tx, posts, fetched_at).await?;
+
+    sqlx::query(
+        r#"
+        insert into feed_snapshot_meta (feed_key, next_cursor, fetched_at)
+        values ($1, $2, $3)
+        on conflict (feed_key) do update set
+            next_cursor = excluded.next_cursor,
+            fetched_at = excluded.fetched_at
+        "#,
+    )
+    .bind(feed_key)
+    .bind(next_cursor)
+    .bind(fetched_at)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query("delete from feed_snapshots where feed_key = $1")
         .bind(feed_key)
         .execute(&mut *tx)
         .await?;
 
-    for (position, post) in posts.iter().enumerate() {
-        sqlx::query(
-            r#"
-            insert into feed_snapshots (feed_key, position, article_id, fetched_at)
-            values ($1, $2, $3, $4)
-            "#,
-        )
-        .bind(feed_key)
-        .bind(position as i32)
-        .bind(&post.id)
-        .bind(fetched_at)
-        .execute(&mut *tx)
-        .await?;
+    let mut seen_ids = HashSet::with_capacity(posts.len());
+    let mut position = 0_i32;
+    for post in posts {
+        if seen_ids.insert(post.id.as_str()) {
+            sqlx::query(
+                r#"
+                insert into feed_snapshots (feed_key, position, article_id, fetched_at)
+                values ($1, $2, $3, $4)
+                "#,
+            )
+            .bind(feed_key)
+            .bind(position)
+            .bind(&post.id)
+            .bind(fetched_at)
+            .execute(&mut *tx)
+            .await?;
+            position += 1;
+        }
     }
 
     tx.commit().await?;
-    Ok(())
+
+    load_fresh_snapshot(pool, feed_key)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+async fn persist_cursor_page_articles(
+    pool: &PgPool,
+    posts: &[UpstreamPost],
+    next_cursor: Option<String>,
+    fetched_at: DateTime<Utc>,
+) -> Result<FeedResponse, sqlx::Error> {
+    if posts.is_empty() {
+        return Ok(FeedResponse {
+            articles: vec![],
+            next_cursor,
+            fetched_at,
+        });
+    }
+
+    let mut tx = pool.begin().await?;
+    upsert_posts_tx(&mut tx, posts, fetched_at).await?;
+    tx.commit().await?;
+
+    let mut unique_ids = Vec::with_capacity(posts.len());
+    let mut seen = HashSet::with_capacity(posts.len());
+    for p in posts {
+        if seen.insert(p.id.as_str()) {
+            unique_ids.push(p.id.clone());
+        }
+    }
+
+    let articles: Vec<Article> = sqlx::query_as(
+        r#"
+        select
+            id,
+            title,
+            translated_title,
+            translation_status,
+            url,
+            source_name,
+            source_icon_url,
+            published_at,
+            read_time_minutes,
+            tags,
+            upvotes_count,
+            comments_count
+        from articles
+        where id = any($1)
+        order by array_position($1, id)
+        "#,
+    )
+    .bind(&unique_ids)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(FeedResponse {
+        articles,
+        next_cursor,
+        fetched_at,
+    })
+}
+
+fn bad_request(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": message })),
+    )
+        .into_response()
 }
 
 fn internal_db_error() -> Response {

@@ -1,7 +1,7 @@
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use newsletter_dev_backend::{
-    AppState, AuthConfig, FakeExternalContentAdapter, UpstreamError, UpstreamPost, build_app,
-    run_migrations,
+    AppState, AuthConfig, FakeExternalContentAdapter, FeedPage, UpstreamError, UpstreamPost,
+    build_app, run_migrations,
 };
 use serde::Deserialize;
 use sqlx::{Connection, Executor, PgConnection, PgPool, postgres::PgPoolOptions};
@@ -24,6 +24,8 @@ struct ConfigureUpstreamPayload {
     #[serde(default)]
     articles: Vec<UpstreamPost>,
     #[serde(default)]
+    pages: HashMap<String, FeedPage>,
+    #[serde(default)]
     translation_delay_ms: u64,
     translation_error: Option<String>,
     #[serde(default)]
@@ -35,15 +37,19 @@ async fn configure_e2e(
     Json(payload): Json<ConfigureUpstreamPayload>,
 ) -> StatusCode {
     if payload.clear_db {
-        sqlx::query("truncate table feed_snapshots, articles restart identity cascade")
-            .execute(&ctrl.db)
-            .await
-            .expect("truncate e2e tables");
+        sqlx::query(
+            "truncate table feed_snapshot_meta, feed_snapshots, articles restart identity cascade",
+        )
+        .execute(&ctrl.db)
+        .await
+        .expect("truncate e2e tables");
     }
     let _ = ctrl.fake.take_translated_ids();
     ctrl.fake.set_delay(Duration::from_millis(payload.delay_ms));
     if let Some(err) = payload.error {
         ctrl.fake.set_error(UpstreamError::Unavailable(err));
+    } else if !payload.pages.is_empty() {
+        ctrl.fake.set_pages(payload.pages);
     } else {
         ctrl.fake.set_posts(payload.articles);
     }
