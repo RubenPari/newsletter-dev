@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import {
   type Article,
+  type ArticleDetail,
   type FeedFilter,
   type FeedView,
   UnauthorizedError,
@@ -10,6 +11,7 @@ import {
 } from "./api";
 import ArticleCard from "./components/ArticleCard.vue";
 import PasscodeGate from "./components/PasscodeGate.vue";
+import ReadingDrawer from "./components/ReadingDrawer.vue";
 import { useTranslationPolling } from "./composables/useTranslationPolling";
 
 type FilterOverlay =
@@ -34,6 +36,7 @@ const activeOverlay = ref<FilterOverlay | null>(null);
 const searchInput = ref("");
 
 const articles = ref<Article[]>([]);
+const selectedArticle = ref<Article | null>(null);
 const nextCursor = ref<string | null>(null);
 const loadingFeed = ref(false);
 const refreshing = ref(false);
@@ -45,8 +48,25 @@ let requestSeq = 0;
 
 function handleUnauthorized() {
   authenticated.value = false;
+  selectedArticle.value = null;
   articles.value = [];
   nextCursor.value = null;
+}
+
+function openArticle(article: Article) {
+  selectedArticle.value = article;
+}
+
+function closeDrawer() {
+  selectedArticle.value = null;
+}
+
+function syncArticleFromDetail(detail: ArticleDetail) {
+  const match = articles.value.find((a) => a.id === detail.id);
+  if (match && detail.translatedTitle) {
+    match.translatedTitle = detail.translatedTitle;
+    match.translationStatus = detail.translationStatus;
+  }
 }
 
 const { startPolling, stopPolling } = useTranslationPolling(
@@ -322,6 +342,7 @@ onMounted(async () => {
                 :article="item"
                 :active-tag="activeTag"
                 @select-tag="selectTag"
+                @open-article="openArticle"
               />
             </li>
           </ol>
@@ -364,6 +385,13 @@ onMounted(async () => {
         </div>
       </template>
     </main>
+
+    <ReadingDrawer
+      :article="selectedArticle"
+      @close="closeDrawer"
+      @unauthorized="handleUnauthorized"
+      @detail-loaded="syncArticleFromDetail"
+    />
   </div>
 </template>
 

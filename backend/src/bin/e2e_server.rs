@@ -1,7 +1,7 @@
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use newsletter_dev_backend::{
     AppState, AuthConfig, FakeExternalContentAdapter, FeedPage, UpstreamError, UpstreamPost,
-    build_app, run_migrations,
+    UpstreamPostDetail, build_app, run_migrations,
 };
 use serde::Deserialize;
 use sqlx::{Connection, Executor, PgConnection, PgPool, postgres::PgPoolOptions};
@@ -30,6 +30,11 @@ struct ConfigureUpstreamPayload {
     translation_error: Option<String>,
     #[serde(default)]
     translations: HashMap<String, String>,
+    #[serde(default)]
+    post_details: HashMap<String, UpstreamPostDetail>,
+    #[serde(default)]
+    extracted_texts: HashMap<String, String>,
+    detail_llm_error: Option<String>,
 }
 
 async fn configure_e2e(
@@ -61,6 +66,19 @@ async fn configure_e2e(
             .set_translation_error(UpstreamError::Unavailable(err));
     } else {
         ctrl.fake.set_translations(payload.translations);
+    }
+
+    if !payload.post_details.is_empty() {
+        ctrl.fake.set_post_details(payload.post_details);
+    }
+    if !payload.extracted_texts.is_empty() {
+        ctrl.fake.set_extracted_texts(payload.extracted_texts);
+    }
+    if let Some(err) = payload.detail_llm_error {
+        ctrl.fake
+            .set_detail_llm_error(UpstreamError::Unavailable(err));
+    } else {
+        ctrl.fake.clear_detail_llm_error();
     }
 
     StatusCode::NO_CONTENT

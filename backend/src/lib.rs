@@ -21,9 +21,10 @@ use std::{
 
 pub use auth::AuthConfig;
 pub use upstream::{
-    Article, ExternalContentPort, FakeExternalContentAdapter, FeedPage, FeedQuery, FeedSource,
-    HttpExternalContentAdapter, LlmConfig, TitleTranslationInput, TranslationStatus, UpstreamError,
-    UpstreamPost,
+    Article, DetailStatus, ExternalContentPort, FakeExternalContentAdapter, FeedPage, FeedQuery,
+    FeedSource, HttpExternalContentAdapter, LlmConfig, ReadingDetailLlmInput,
+    ReadingDetailLlmOutput, SummarySource, TitleTranslationInput, TranslationStatus, UpstreamError,
+    UpstreamPost, UpstreamPostDetail,
 };
 
 #[derive(Clone)]
@@ -108,6 +109,11 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/articles/translations",
             post(feed::poll_article_translations),
+        )
+        .route("/api/articles/{id}/detail", get(feed::get_article_detail))
+        .route(
+            "/api/articles/{id}/detail/retry",
+            post(feed::retry_article_detail),
         )
         .route_layer(middleware::from_fn_with_state(auth, auth::require_session))
         .with_state(state);

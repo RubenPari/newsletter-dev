@@ -1,4 +1,6 @@
 export type TranslationStatus = "pending" | "ready" | "failed";
+export type DetailStatus = "none" | "ready" | "failed";
+export type SummarySource = "daily_dev" | "article_fallback";
 export type FeedView = "foryou" | "popular" | "discussed";
 
 export type FeedFilter =
@@ -25,6 +27,27 @@ export interface ArticleTranslationState {
   id: string;
   translatedTitle: string | null;
   translationStatus: TranslationStatus;
+}
+
+export interface ArticleDetail {
+  id: string;
+  title: string;
+  translatedTitle: string | null;
+  translationStatus: TranslationStatus;
+  url: string;
+  sourceName: string;
+  sourceIconUrl: string | null;
+  publishedAt: string;
+  readTimeMinutes: number | null;
+  tags: string[];
+  upvotesCount: number;
+  commentsCount: number;
+  commentsPermalink: string | null;
+  originalSummary: string | null;
+  summarySource: SummarySource | null;
+  translatedSummary: string | null;
+  communitySummary: string | null;
+  detailStatus: DetailStatus;
 }
 
 export interface FeedResponse {
@@ -172,4 +195,22 @@ export async function pollArticleTranslations(
 
   const body = (await res.json()) as { items: ArticleTranslationState[] };
   return body.items;
+}
+
+export async function fetchArticleDetail(id: string): Promise<ArticleDetail> {
+  const res = await authenticatedFetch(
+    `/api/articles/${encodeURIComponent(id)}/detail`,
+    { method: "GET" },
+    "Impossibile caricare la scheda di lettura. Riprova tra poco.",
+  );
+  return (await res.json()) as ArticleDetail;
+}
+
+export async function retryArticleDetail(id: string): Promise<ArticleDetail> {
+  const res = await authenticatedFetch(
+    `/api/articles/${encodeURIComponent(id)}/detail/retry`,
+    { method: "POST" },
+    "Impossibile riprovare la traduzione in questo momento.",
+  );
+  return (await res.json()) as ArticleDetail;
 }

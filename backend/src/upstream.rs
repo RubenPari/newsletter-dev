@@ -13,6 +13,8 @@ use std::{
 
 const TITLE_TRANSLATION_SYSTEM_PROMPT: &str = "Sei un editor tecnico italiano per sviluppatori software. Traduci dall'inglese all'italiano naturale e scorrevole i titoli degli articoli forniti, mantenendo INVARIATI i termini tecnici informatici consolidati (es. hook, SSR, hydration, deadlock, zero-copy, runtime, crate, tree-shaking), i nomi propri di linguaggi, framework, librerie e gli identificatori di codice. Rispondi ESCLUSIVAMENTE con un oggetto JSON valido nella forma {\"translations\": [{\"id\": \"...\", \"translatedTitle\": \"...\"}]}.";
 
+const READING_DETAIL_SYSTEM_PROMPT: &str = "Sei un editor tecnico italiano per sviluppatori software. Dato un articolo in inglese (titolo e testo/TL;DR) e gli eventuali commenti della community, produci: (1) \"translatedTitle\": titolo tradotto in italiano tecnico naturale; (2) \"translatedSummary\": un riassunto chiaro e ben strutturato in italiano (2-4 frasi o punti brevi) mantenendo INVARIATI i termini tecnici consolidati (es. hook, SSR, hydration, deadlock, zero-copy, runtime, crate); (3) \"communitySummary\": se sono forniti commenti significativi, una breve sintesi in italiano (1-3 frasi) delle osservazioni tecniche principali della community, altrimenti null. Rispondi ESCLUSIVAMENTE con un oggetto JSON valido: {\"translatedTitle\": \"...\", \"translatedSummary\": \"...\", \"communitySummary\": \"...\" | null}.";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
@@ -20,6 +22,49 @@ pub enum TranslationStatus {
     Pending,
     Ready,
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum DetailStatus {
+    None,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum SummarySource {
+    DailyDev,
+    ArticleFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamPostDetail {
+    pub summary: Option<String>,
+    pub comments_permalink: Option<String>,
+    #[serde(default)]
+    pub comments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingDetailLlmInput {
+    pub id: String,
+    pub title: String,
+    pub source_text: String,
+    pub comments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadingDetailLlmOutput {
+    pub translated_title: Option<String>,
+    pub translated_summary: String,
+    pub community_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -116,6 +161,18 @@ pub trait ExternalContentPort: Send + Sync {
         &self,
         items: Vec<TitleTranslationInput>,
     ) -> BoxFuture<'_, Result<HashMap<String, String>, UpstreamError>>;
+
+    fn fetch_post_detail(
+        &self,
+        post_id: &str,
+    ) -> BoxFuture<'_, Result<UpstreamPostDetail, UpstreamError>>;
+
+    fn extract_article_text(&self, url: &str) -> BoxFuture<'_, Result<String, UpstreamError>>;
+
+    fn summarize_reading_detail(
+        &self,
+        input: ReadingDetailLlmInput,
+    ) -> BoxFuture<'_, Result<ReadingDetailLlmOutput, UpstreamError>>;
 }
 
 #[derive(Clone)]
@@ -131,6 +188,10 @@ struct FakeState {
     translations: Result<HashMap<String, String>, UpstreamError>,
     translation_delay: Duration,
     translated_ids_log: Vec<String>,
+    post_details: HashMap<String, UpstreamPostDetail>,
+    extracted_texts: HashMap<String, String>,
+    detail_llm_error: Option<UpstreamError>,
+    summarized_detail_ids_log: Vec<String>,
 }
 
 impl FakeExternalContentAdapter {
@@ -151,6 +212,10 @@ impl FakeExternalContentAdapter {
                 translations: Ok(HashMap::new()),
                 translation_delay: Duration::ZERO,
                 translated_ids_log: Vec::new(),
+                post_details: HashMap::new(),
+                extracted_texts: HashMap::new(),
+                detail_llm_error: None,
+                summarized_detail_ids_log: Vec::new(),
             })),
         }
     }
@@ -201,6 +266,41 @@ impl FakeExternalContentAdapter {
     pub fn take_translated_ids(&self) -> Vec<String> {
         let mut guard = self.state.lock().expect("lock fake upstream");
         std::mem::take(&mut guard.translated_ids_log)
+    }
+
+    pub fn set_post_detail(&self, post_id: impl Into<String>, detail: UpstreamPostDetail) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.post_details.insert(post_id.into(), detail);
+    }
+
+    pub fn set_post_details(&self, details: HashMap<String, UpstreamPostDetail>) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.post_details = details;
+    }
+
+    pub fn set_extracted_text(&self, url: impl Into<String>, text: impl Into<String>) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.extracted_texts.insert(url.into(), text.into());
+    }
+
+    pub fn set_extracted_texts(&self, texts: HashMap<String, String>) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.extracted_texts = texts;
+    }
+
+    pub fn set_detail_llm_error(&self, err: UpstreamError) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.detail_llm_error = Some(err);
+    }
+
+    pub fn clear_detail_llm_error(&self) {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        guard.detail_llm_error = None;
+    }
+
+    pub fn take_summarized_detail_ids(&self) -> Vec<String> {
+        let mut guard = self.state.lock().expect("lock fake upstream");
+        std::mem::take(&mut guard.summarized_detail_ids_log)
     }
 }
 
@@ -263,6 +363,78 @@ impl ExternalContentPort for FakeExternalContentAdapter {
                 }
             }
             Ok(out)
+        })
+    }
+
+    fn fetch_post_detail(
+        &self,
+        post_id: &str,
+    ) -> BoxFuture<'_, Result<UpstreamPostDetail, UpstreamError>> {
+        let id = post_id.to_string();
+        let detail = {
+            let guard = self.state.lock().expect("lock fake upstream");
+            guard
+                .post_details
+                .get(&id)
+                .cloned()
+                .unwrap_or(UpstreamPostDetail {
+                    summary: None,
+                    comments_permalink: Some(format!("https://app.daily.dev/posts/{id}")),
+                    comments: Vec::new(),
+                })
+        };
+        Box::pin(async move { Ok(detail) })
+    }
+
+    fn extract_article_text(&self, url: &str) -> BoxFuture<'_, Result<String, UpstreamError>> {
+        let text = {
+            let guard = self.state.lock().expect("lock fake upstream");
+            guard.extracted_texts.get(url).cloned()
+        };
+        Box::pin(async move {
+            text.ok_or_else(|| {
+                UpstreamError::Unavailable("Testo della pagina originale non disponibile".into())
+            })
+        })
+    }
+
+    fn summarize_reading_detail(
+        &self,
+        input: ReadingDetailLlmInput,
+    ) -> BoxFuture<'_, Result<ReadingDetailLlmOutput, UpstreamError>> {
+        let (delay, err, title_map) = {
+            let mut guard = self.state.lock().expect("lock fake upstream");
+            guard.summarized_detail_ids_log.push(input.id.clone());
+            (
+                guard.translation_delay,
+                guard.detail_llm_error.clone(),
+                guard.translations.clone().ok(),
+            )
+        };
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(err) = err {
+                return Err(err);
+            }
+            let translated_title = title_map
+                .and_then(|m| m.get(&input.id).cloned())
+                .or_else(|| Some(format!("[IT] {}", input.title)));
+            let translated_summary = format!("[IT] {}", input.source_text);
+            let community_summary = if input.comments.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "La community evidenzia: {}",
+                    input.comments.join(" ")
+                ))
+            };
+            Ok(ReadingDetailLlmOutput {
+                translated_title,
+                translated_summary,
+                community_summary,
+            })
         })
     }
 }
@@ -342,6 +514,81 @@ struct DailyDevSource {
 }
 
 #[derive(Deserialize)]
+struct DailyDevPostDetailResponse {
+    data: DailyDevPostDetailData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyDevPostDetailData {
+    summary: Option<String>,
+    comments_permalink: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DailyDevCommentsResponse {
+    #[serde(default)]
+    data: Vec<DailyDevCommentItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyDevCommentItem {
+    #[serde(default)]
+    content: String,
+}
+
+fn extract_readable_text_from_html(html: &str) -> String {
+    let mut cleaned = String::with_capacity(html.len().min(8192));
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    let mut in_tag = false;
+
+    while i < bytes.len() {
+        if !in_tag && bytes[i] == b'<' {
+            let rest = &lower[i..];
+            if let Some(end_tag) = ["<script", "<style", "<noscript"]
+                .iter()
+                .find(|tag| rest.starts_with(*tag))
+                .map(|tag| format!("</{}", &tag[1..]))
+                && let Some(pos) = rest.find(&end_tag)
+            {
+                i += pos + end_tag.len();
+                if let Some(gt) = lower[i..].find('>') {
+                    i += gt + 1;
+                }
+                cleaned.push(' ');
+                continue;
+            }
+            in_tag = true;
+            cleaned.push(' ');
+            i += 1;
+        } else if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+        } else {
+            let ch = html[i..].chars().next().unwrap_or(' ');
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    let decoded = cleaned
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+
+    let normalized: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalized.chars().take(4000).collect()
+}
+
+#[derive(Deserialize)]
 struct ChatCompletionResponse {
     #[serde(default)]
     choices: Vec<ChatChoice>,
@@ -395,6 +642,41 @@ fn is_external_publisher_url(url: &str) -> bool {
         return false;
     };
     host != "daily.dev" && !host.ends_with(".daily.dev")
+}
+
+fn is_safe_public_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+        return false;
+    }
+    if let Ok(ip) = lower.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_private()
+                    && !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_unspecified()
+                    && !v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !v6.is_unique_local()
+                    && !v6.is_unicast_link_local()
+            }
+        };
+    }
+    true
 }
 
 impl HttpExternalContentAdapter {
@@ -596,4 +878,266 @@ impl ExternalContentPort for HttpExternalContentAdapter {
             Ok(out)
         })
     }
+
+    fn fetch_post_detail(
+        &self,
+        post_id: &str,
+    ) -> BoxFuture<'_, Result<UpstreamPostDetail, UpstreamError>> {
+        let post_id = post_id.to_string();
+        Box::pin(async move {
+            let token = self.daily_dev_token.trim();
+            if token.is_empty() {
+                return Err(UpstreamError::Unauthorized);
+            }
+
+            let mut post_url = Url::parse(&self.daily_dev_base_url)
+                .map_err(|e| UpstreamError::Unavailable(format!("URL base non valido: {e}")))?;
+            {
+                let mut segments = post_url.path_segments_mut().map_err(|_| {
+                    UpstreamError::Unavailable("URL base non supporta segmenti".to_string())
+                })?;
+                segments.pop_if_empty();
+                segments.extend(["posts", post_id.as_str()]);
+            }
+
+            let res = self
+                .client
+                .get(post_url)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .send()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+
+            if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(UpstreamError::Unauthorized);
+            }
+            if !res.status().is_success() {
+                return Err(UpstreamError::Unavailable(format!(
+                    "HTTP status {}",
+                    res.status()
+                )));
+            }
+
+            let parsed: DailyDevPostDetailResponse = res
+                .json()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+
+            let summary = parsed
+                .data
+                .summary
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let comments_permalink = parsed
+                .data
+                .comments_permalink
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    Url::parse(s)
+                        .ok()
+                        .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+                });
+
+            let mut comments = Vec::new();
+            if let Ok(mut comments_url) = Url::parse(&self.daily_dev_base_url) {
+                if let Ok(mut segments) = comments_url.path_segments_mut() {
+                    segments.pop_if_empty();
+                    segments.extend(["posts", post_id.as_str(), "comments"]);
+                }
+                comments_url.query_pairs_mut().append_pair("limit", "10");
+
+                if let Ok(c_res) = self
+                    .client
+                    .get(comments_url)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .send()
+                    .await
+                    && c_res.status().is_success()
+                    && let Ok(c_parsed) = c_res.json::<DailyDevCommentsResponse>().await
+                {
+                    comments = c_parsed
+                        .data
+                        .into_iter()
+                        .filter_map(|c| {
+                            let text = c.content.trim().to_string();
+                            if text.len() >= 15 { Some(text) } else { None }
+                        })
+                        .take(8)
+                        .collect();
+                }
+            }
+
+            Ok(UpstreamPostDetail {
+                summary,
+                comments_permalink,
+                comments,
+            })
+        })
+    }
+
+    fn extract_article_text(&self, url: &str) -> BoxFuture<'_, Result<String, UpstreamError>> {
+        let url = url.to_string();
+        Box::pin(async move {
+            if !is_safe_public_http_url(&url) {
+                return Err(UpstreamError::Unavailable(
+                    "URL articolo non consentito".to_string(),
+                ));
+            }
+
+            let mut res = self
+                .client
+                .get(&url)
+                .header(
+                    header::USER_AGENT,
+                    "Mozilla/5.0 (compatible; NewsletterDevReader/1.0)",
+                )
+                .send()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+
+            if !is_safe_public_http_url(res.url().as_str()) {
+                return Err(UpstreamError::Unavailable(
+                    "Redirect verso URL non consentito".to_string(),
+                ));
+            }
+
+            if !res.status().is_success() {
+                return Err(UpstreamError::Unavailable(format!(
+                    "HTTP status {}",
+                    res.status()
+                )));
+            }
+
+            const MAX_HTML_BYTES: usize = 512 * 1024;
+            let mut buf = Vec::with_capacity(16 * 1024);
+            while let Some(chunk) = res
+                .chunk()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?
+            {
+                let remaining = MAX_HTML_BYTES.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+
+            let html = String::from_utf8_lossy(&buf);
+            let text = extract_readable_text_from_html(&html);
+            if text.is_empty() {
+                return Err(UpstreamError::Unavailable(
+                    "Contenuto leggibile non trovato".to_string(),
+                ));
+            }
+            Ok(text)
+        })
+    }
+
+    fn summarize_reading_detail(
+        &self,
+        input: ReadingDetailLlmInput,
+    ) -> BoxFuture<'_, Result<ReadingDetailLlmOutput, UpstreamError>> {
+        Box::pin(async move {
+            let Some(llm) = &self.llm else {
+                return Err(UpstreamError::Unavailable(
+                    "LLM non configurato".to_string(),
+                ));
+            };
+            let api_key = llm.api_key.trim();
+            let base_url = llm.base_url.trim().trim_end_matches('/');
+            let model = llm.model.trim();
+            if api_key.is_empty() || base_url.is_empty() || model.is_empty() {
+                return Err(UpstreamError::Unavailable(
+                    "Configurazione LLM incompleta".to_string(),
+                ));
+            }
+
+            let user_payload = serde_json::to_string(&json!({
+                "title": input.title,
+                "sourceText": input.source_text,
+                "comments": input.comments,
+            }))
+            .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+            let endpoint = format!("{base_url}/chat/completions");
+
+            let res = self
+                .client
+                .post(&endpoint)
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .json(&json!({
+                    "model": model,
+                    "temperature": 0.2,
+                    "response_format": { "type": "json_object" },
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": READING_DETAIL_SYSTEM_PROMPT
+                        },
+                        {
+                            "role": "user",
+                            "content": user_payload
+                        }
+                    ]
+                }))
+                .send()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+
+            if matches!(res.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(UpstreamError::Unauthorized);
+            }
+            if !res.status().is_success() {
+                return Err(UpstreamError::Unavailable(format!(
+                    "LLM HTTP status {}",
+                    res.status()
+                )));
+            }
+
+            let completion: ChatCompletionResponse = res
+                .json()
+                .await
+                .map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+            let raw_content = completion
+                .choices
+                .first()
+                .and_then(|c| c.message.content.as_deref())
+                .ok_or_else(|| {
+                    UpstreamError::Unavailable("Risposta LLM priva di contenuto".to_string())
+                })?;
+
+            let cleaned = strip_markdown_json_fence(raw_content);
+            let parsed: LlmReadingDetailResponse = serde_json::from_str(cleaned)
+                .map_err(|e| UpstreamError::Unavailable(format!("JSON LLM non valido: {e}")))?;
+
+            let translated_summary = parsed.translated_summary.trim().to_string();
+            if translated_summary.is_empty() {
+                return Err(UpstreamError::Unavailable(
+                    "Riassunto LLM vuoto".to_string(),
+                ));
+            }
+
+            let translated_title = parsed
+                .translated_title
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let community_summary = parsed
+                .community_summary
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            Ok(ReadingDetailLlmOutput {
+                translated_title,
+                translated_summary,
+                community_summary,
+            })
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmReadingDetailResponse {
+    translated_title: Option<String>,
+    translated_summary: String,
+    community_summary: Option<String>,
 }

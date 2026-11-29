@@ -1,8 +1,8 @@
 use crate::{
     AppState,
     upstream::{
-        Article, FeedQuery, FeedSource, TitleTranslationInput, TranslationStatus, UpstreamError,
-        UpstreamPost,
+        Article, DetailStatus, FeedQuery, FeedSource, ReadingDetailLlmInput, SummarySource,
+        TitleTranslationInput, TranslationStatus, UpstreamError, UpstreamPost,
     },
 };
 use axum::{
@@ -172,6 +172,226 @@ pub async fn refresh_search_posts(
     match parse_search_source(params.q) {
         Ok(source) => serve_feed(&state, source, None, true).await,
         Err(msg) => bad_request(msg),
+    }
+}
+
+#[derive(Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleDetailResponse {
+    pub id: String,
+    pub title: String,
+    pub translated_title: Option<String>,
+    pub translation_status: TranslationStatus,
+    pub url: String,
+    pub comments_permalink: Option<String>,
+    pub source_name: String,
+    pub source_icon_url: Option<String>,
+    pub published_at: DateTime<Utc>,
+    pub read_time_minutes: Option<i32>,
+    pub tags: Vec<String>,
+    pub upvotes_count: i32,
+    pub comments_count: i32,
+    pub original_summary: Option<String>,
+    pub summary_source: Option<SummarySource>,
+    pub translated_summary: Option<String>,
+    pub community_summary: Option<String>,
+    pub detail_status: DetailStatus,
+}
+
+pub async fn get_article_detail(
+    State(state): State<AppState>,
+    Path(article_id): Path<String>,
+) -> Response {
+    load_or_generate_detail(&state, &article_id, false).await
+}
+
+pub async fn retry_article_detail(
+    State(state): State<AppState>,
+    Path(article_id): Path<String>,
+) -> Response {
+    load_or_generate_detail(&state, &article_id, true).await
+}
+
+async fn fetch_article_detail_row(
+    pool: &PgPool,
+    article_id: &str,
+) -> Result<Option<ArticleDetailResponse>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        select
+            id,
+            title,
+            translated_title,
+            translation_status,
+            url,
+            comments_permalink,
+            source_name,
+            source_icon_url,
+            published_at,
+            read_time_minutes,
+            tags,
+            upvotes_count,
+            comments_count,
+            original_summary,
+            summary_source,
+            translated_summary,
+            community_summary,
+            detail_status
+        from articles
+        where id = $1
+        "#,
+    )
+    .bind(article_id)
+    .fetch_optional(pool)
+    .await
+}
+
+async fn load_or_generate_detail(
+    state: &AppState,
+    article_id: &str,
+    force_retry: bool,
+) -> Response {
+    let existing = match fetch_article_detail_row(&state.db, article_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Notizia non trovata." })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(?err, "failed loading article detail from PostgreSQL");
+            return internal_db_error();
+        }
+    };
+
+    if !force_retry && existing.detail_status == DetailStatus::Ready {
+        return (StatusCode::OK, Json(existing)).into_response();
+    }
+
+    let upstream_detail = state.upstream.fetch_post_detail(article_id).await.ok();
+    let comments_permalink = upstream_detail
+        .as_ref()
+        .and_then(|d| d.comments_permalink.clone())
+        .or(existing.comments_permalink.clone());
+    let comments = upstream_detail
+        .as_ref()
+        .map(|d| d.comments.clone())
+        .unwrap_or_default();
+
+    let (original_summary, summary_source) = match upstream_detail
+        .as_ref()
+        .and_then(|d| d.summary.clone())
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(tldr) => (Some(tldr), Some(SummarySource::DailyDev)),
+        None => {
+            if let Some(prev) = existing.original_summary.clone().filter(|s| !s.is_empty()) {
+                (Some(prev), existing.summary_source)
+            } else {
+                match state.upstream.extract_article_text(&existing.url).await {
+                    Ok(extracted) => (Some(extracted), Some(SummarySource::ArticleFallback)),
+                    Err(err) => {
+                        tracing::warn!(?err, "fallback article text extraction failed");
+                        (None, None)
+                    }
+                }
+            }
+        }
+    };
+
+    let Some(source_text) = original_summary.clone() else {
+        let _ = sqlx::query(
+            r#"
+            update articles
+            set comments_permalink = coalesce($2, comments_permalink),
+                detail_status = 'failed',
+                updated_at = now()
+            where id = $1
+            "#,
+        )
+        .bind(article_id)
+        .bind(&comments_permalink)
+        .execute(&state.db)
+        .await;
+
+        return match fetch_article_detail_row(&state.db, article_id).await {
+            Ok(Some(row)) => (StatusCode::OK, Json(row)).into_response(),
+            _ => internal_db_error(),
+        };
+    };
+
+    let llm_result = state
+        .upstream
+        .summarize_reading_detail(ReadingDetailLlmInput {
+            id: existing.id.clone(),
+            title: existing.title.clone(),
+            source_text,
+            comments,
+        })
+        .await;
+
+    let save_res = match llm_result {
+        Ok(out) => {
+            sqlx::query(
+                r#"
+                update articles
+                set comments_permalink = coalesce($2, comments_permalink),
+                    original_summary = $3,
+                    summary_source = $4,
+                    translated_summary = $5,
+                    community_summary = $6,
+                    translated_title = coalesce(translated_title, $7),
+                    translation_status = case
+                        when translated_title is null and $7 is not null then 'ready'
+                        else translation_status
+                    end,
+                    detail_status = 'ready',
+                    updated_at = now()
+                where id = $1
+                "#,
+            )
+            .bind(article_id)
+            .bind(&comments_permalink)
+            .bind(&original_summary)
+            .bind(summary_source)
+            .bind(&out.translated_summary)
+            .bind(&out.community_summary)
+            .bind(&out.translated_title)
+            .execute(&state.db)
+            .await
+        }
+        Err(err) => {
+            tracing::warn!(?err, "LLM detail summarization failed, degrading gracefully");
+            sqlx::query(
+                r#"
+                update articles
+                set comments_permalink = coalesce($2, comments_permalink),
+                    original_summary = $3,
+                    summary_source = $4,
+                    detail_status = 'failed',
+                    updated_at = now()
+                where id = $1
+                "#,
+            )
+            .bind(article_id)
+            .bind(&comments_permalink)
+            .bind(&original_summary)
+            .bind(summary_source)
+            .execute(&state.db)
+            .await
+        }
+    };
+
+    if let Err(err) = save_res {
+        tracing::error!(?err, "failed persisting article detail in PostgreSQL");
+        return internal_db_error();
+    }
+
+    match fetch_article_detail_row(&state.db, article_id).await {
+        Ok(Some(row)) => (StatusCode::OK, Json(row)).into_response(),
+        _ => internal_db_error(),
     }
 }
 

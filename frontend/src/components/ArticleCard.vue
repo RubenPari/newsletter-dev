@@ -10,6 +10,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   selectTag: [tag: string];
+  openArticle: [article: Article];
 }>();
 
 const iconFailed = ref(false);
@@ -30,7 +31,7 @@ const sourceInitial = computed(
 </script>
 
 <template>
-  <article class="article-card">
+  <article class="article-card" @click="emit('openArticle', article)">
     <div class="card-meta">
       <span class="source-badge">
         <img
@@ -75,14 +76,13 @@ const sourceInitial = computed(
 
     <div class="card-heading-row">
       <h2 class="card-title">
-        <a
-          :href="article.url"
-          target="_blank"
-          rel="noopener noreferrer"
+        <button
+          type="button"
           class="title-link"
+          @click.stop="emit('openArticle', article)"
         >
           {{ displayTitle }}
-        </a>
+        </button>
       </h2>
 
       <a
@@ -92,6 +92,7 @@ const sourceInitial = computed(
         class="direct-source-btn"
         :aria-label="`Apri articolo originale: ${displayTitle}`"
         title="Apri fonte originale"
+        @click.stop
       >
         <span aria-hidden="true">↗</span>
       </a>
@@ -105,7 +106,7 @@ const sourceInitial = computed(
             class="tag-pill"
             :class="{ 'is-active': activeTag === tag }"
             :aria-pressed="activeTag === tag"
-            @click="emit('selectTag', tag)"
+            @click.stop="emit('selectTag', tag)"
           >
             #{{ tag }}
           </button>
@@ -139,6 +140,7 @@ const sourceInitial = computed(
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  cursor: pointer;
   transition: border-color 140ms ease;
 }
 
@@ -217,8 +219,13 @@ const sourceInitial = computed(
 }
 
 .title-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  text-align: left;
   color: var(--text-primary);
-  text-decoration: none;
+  cursor: pointer;
 }
 
 .title-link:hover {

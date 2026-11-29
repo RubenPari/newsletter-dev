@@ -1214,3 +1214,191 @@ async fn http_adapter_requests_popular_discussed_tag_search_and_cursor_endpoints
         assert_eq!(page.next_cursor.as_deref(), Some("next-cur-99"));
     }
 }
+
+#[tokio::test]
+async fn article_detail_translates_tldr_uses_fallback_synthesizes_comments_caches_and_retries() {
+    let test_db = TestDatabase::create().await;
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![
+        sample_post(
+            "det-tldr",
+            "Async Rust Cancellation Safety",
+            "https://example.com/cancellation",
+        ),
+        sample_post(
+            "det-fallback",
+            "Minimal CSS Architecture",
+            "https://example.com/minimal-css",
+        ),
+    ]));
+    fake.set_translations(HashMap::from([
+        (
+            "det-tldr".to_string(),
+            "Sicurezza alla cancellazione in Rust asincrono".to_string(),
+        ),
+        (
+            "det-fallback".to_string(),
+            "Architettura CSS minimale".to_string(),
+        ),
+    ]));
+    fake.set_post_detail(
+        "det-tldr",
+        newsletter_dev_backend::UpstreamPostDetail {
+            summary: Some("Explains select! pitfalls and how to design cancel-safe futures.".into()),
+            comments_permalink: Some("https://app.daily.dev/posts/det-tldr".into()),
+            comments: vec!["Great explanation of tokio::select! pitfalls.".into()],
+        },
+    );
+    fake.set_post_detail(
+        "det-fallback",
+        newsletter_dev_backend::UpstreamPostDetail {
+            summary: None,
+            comments_permalink: Some("https://app.daily.dev/posts/det-fallback".into()),
+            comments: vec![],
+        },
+    );
+    fake.set_extracted_text(
+        "https://example.com/minimal-css",
+        "Native CSS custom properties eliminate most utility frameworks.",
+    );
+
+    let app = build_app(AppState::new(
+        test_auth_config(),
+        test_db.pool.clone(),
+        fake.clone(),
+    ));
+    let cookie = login_cookie(&app).await;
+
+    // Seed articles via feed first
+    let feed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/feeds/foryou")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feed_res.status(), StatusCode::OK);
+
+    // 1. Detail with daily.dev TL;DR + comments
+    let d1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/articles/det-tldr/detail")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1.status(), StatusCode::OK);
+    let d1_body: Value =
+        serde_json::from_slice(&d1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(d1_body["detailStatus"], json!("ready"));
+    assert_eq!(d1_body["summarySource"], json!("daily_dev"));
+    assert_eq!(
+        d1_body["commentsPermalink"],
+        json!("https://app.daily.dev/posts/det-tldr")
+    );
+    assert!(
+        d1_body["translatedSummary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[IT]"),
+        "expected Italian summary: {d1_body}"
+    );
+    assert!(
+        d1_body["communitySummary"].as_str().is_some(),
+        "expected community summary when comments exist: {d1_body}"
+    );
+    assert_eq!(fake.take_summarized_detail_ids(), vec!["det-tldr"]);
+
+    // Second open serves from PostgreSQL cache without invoking LLM again
+    let d1_cached = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/articles/det-tldr/detail")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1_cached.status(), StatusCode::OK);
+    assert!(
+        fake.take_summarized_detail_ids().is_empty(),
+        "cached reading detail must not re-invoke LLM"
+    );
+
+    // 2. Detail without daily.dev TL;DR triggers article_fallback and hides communitySummary when no comments
+    let d2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/articles/det-fallback/detail")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d2.status(), StatusCode::OK);
+    let d2_body: Value =
+        serde_json::from_slice(&d2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(d2_body["detailStatus"], json!("ready"));
+    assert_eq!(d2_body["summarySource"], json!("article_fallback"));
+    assert_eq!(d2_body["communitySummary"], Value::Null);
+    assert!(
+        d2_body["originalSummary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Native CSS custom properties")
+    );
+
+    // 3. LLM failure degrades gracefully to originalSummary + detailStatus = "failed", then retry recovers
+    fake.set_detail_llm_error(UpstreamError::Unavailable("llm down".into()));
+    let retry_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/articles/det-tldr/detail/retry")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_fail.status(), StatusCode::OK);
+    let fail_body: Value = serde_json::from_slice(
+        &retry_fail.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(fail_body["detailStatus"], json!("failed"));
+    assert!(fail_body["originalSummary"].as_str().is_some());
+
+    fake.clear_detail_llm_error();
+    let retry_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/articles/det-tldr/detail/retry")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_ok.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&retry_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_body["detailStatus"], json!("ready"));
+    assert!(ok_body["translatedSummary"].as_str().is_some());
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    test_db.cleanup().await;
+}
