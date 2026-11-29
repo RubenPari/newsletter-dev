@@ -691,6 +691,78 @@ async fn two_phase_translation_returns_immediately_skips_cached_ids_and_degrades
     test_db.cleanup().await;
 }
 
+async fn get_text(app: &Router, uri: &str) -> (StatusCode, String, String) {
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+        .unwrap();
+    (status, content_type, body)
+}
+
+#[tokio::test]
+async fn production_router_serves_vue_bundle_with_spa_fallback_and_healthcheck() {
+    let test_db = TestDatabase::create().await;
+    let static_dir = std::env::temp_dir().join(format!(
+        "nd-static-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(static_dir.join("assets")).unwrap();
+    std::fs::write(
+        static_dir.join("index.html"),
+        "<!doctype html><div id=\"app\"></div>",
+    )
+    .unwrap();
+    std::fs::write(static_dir.join("assets/app.js"), "console.log('rassegna')").unwrap();
+
+    let fake = Arc::new(FakeExternalContentAdapter::with_posts(vec![]));
+    let app = build_app(
+        AppState::new(test_auth_config(), test_db.pool.clone(), fake)
+            .with_static_dir(static_dir.clone()),
+    );
+
+    let (status, content_type, body) = get_text(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    assert!(body.contains("id=\"app\""));
+
+    let (status, content_type, body) = get_text(&app, "/assets/app.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.contains("javascript"), "{content_type}");
+    assert!(body.contains("rassegna"));
+
+    // Client-side navigation paths fall back to the SPA shell
+    let (status, _, body) = get_text(&app, "/per-te").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("id=\"app\""));
+
+    // Unknown API paths (including trailing slash) stay JSON 404s instead of returning the SPA shell
+    let (status, _, body) = get_text(&app, "/api/non-esiste").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("Risorsa non trovata"), "{body}");
+
+    let (status, _, body) = get_text(&app, "/api/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("Risorsa non trovata"), "{body}");
+
+    let (status, _, body) = get_text(&app, "/api/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "ok");
+
+    let _ = std::fs::remove_dir_all(&static_dir);
+    test_db.cleanup().await;
+}
+
 #[tokio::test]
 async fn litellm_proxy_adapter_translates_batch_and_preserves_technical_jargon_prompt() {
     let llm_server = Router::new().route(

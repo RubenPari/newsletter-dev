@@ -1,0 +1,127 @@
+name: CI / CD
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    name: Test & Container Smoke Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: newsletter
+          POSTGRES_PASSWORD: newsletter
+          POSTGRES_DB: newsletter_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U newsletter -d newsletter_dev"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust integration tests on PostgreSQL
+        env:
+          TEST_ADMIN_DATABASE_URL: postgres://newsletter:newsletter@localhost:5432/postgres
+        run: cargo test --manifest-path backend/Cargo.toml
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Typecheck & build frontend
+        run: pnpm --dir frontend run build
+
+      - name: Install Playwright Chromium
+        run: pnpm --dir frontend exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E suite
+        env:
+          CI: "true"
+          TEST_ADMIN_DATABASE_URL: postgres://newsletter:newsletter@localhost:5432/postgres
+        run: pnpm --dir frontend run test:e2e
+
+      - name: Build and smoke-test production Docker containers
+        run: |
+          docker build -f Dockerfile -t newsletter-dev-app:ci .
+          docker build -f Dockerfile.litellm -t newsletter-dev-litellm:ci .
+          docker run -d --name nd-ci-smoke --network host \
+            -e DATABASE_URL=postgres://newsletter:newsletter@127.0.0.1:5432/newsletter_dev \
+            -e APP_PASSWORD=ci-smoke-pass \
+            -e SESSION_SECRET=ci-smoke-secret-32-chars-minimum-key \
+            newsletter-dev-app:ci
+          trap 'docker rm -f nd-ci-smoke' EXIT
+          for _ in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(curl -fsS http://127.0.0.1:8080/api/health)" = "ok"
+          curl -fsS http://127.0.0.1:8080/ | grep -q 'id="app"'
+          curl -fsS http://127.0.0.1:8080/per-te | grep -q 'id="app"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/non-esiste)" = "404"
+
+  deploy:
+    name: Deploy to Google Cloud Run
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Build, push, and deploy Cloud Run service
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          CLOUD_SQL_CONNECTION_NAME: ${{ vars.CLOUD_SQL_CONNECTION_NAME }}
+          CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          ARTIFACT_REPO: ${{ vars.ARTIFACT_REPO }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: ./scripts/deploy-gcp.sh

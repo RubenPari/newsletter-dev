@@ -3,12 +3,19 @@ pub mod feed;
 pub mod upstream;
 
 use axum::{
-    Router, middleware,
-    routing::{get, post},
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
 };
+use serde_json::json;
 use sqlx::{PgPool, migrate::MigrateError};
+use tower_http::services::{ServeDir, ServeFile};
 use std::{
     collections::HashSet,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -24,6 +31,7 @@ pub struct AppState {
     pub db: PgPool,
     pub upstream: Arc<dyn ExternalContentPort>,
     pub in_flight_translations: Arc<Mutex<HashSet<(String, String)>>>,
+    pub static_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -33,7 +41,13 @@ impl AppState {
             db,
             upstream,
             in_flight_translations: Arc::new(Mutex::new(HashSet::new())),
+            static_dir: None,
         }
+    }
+
+    pub fn with_static_dir(mut self, dir: PathBuf) -> Self {
+        self.static_dir = Some(dir);
+        self
     }
 }
 
@@ -41,12 +55,40 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), MigrateError> {
     sqlx::migrate!("./migrations").run(pool).await
 }
 
+async fn healthz(State(db): State<PgPool>) -> Response {
+    match sqlx::query("select 1").execute(&db).await {
+        Ok(_) => (StatusCode::OK, "ok").into_response(),
+        Err(err) => {
+            tracing::error!(?err, "healthcheck: PostgreSQL unreachable");
+            (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response()
+        }
+    }
+}
+
+async fn api_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "Risorsa non trovata." })),
+    )
+        .into_response()
+}
+
 pub fn build_app(state: AppState) -> Router {
     let auth = state.auth.clone();
-    let auth_routes = Router::new()
+    let static_dir = state.static_dir.clone();
+
+    let public_routes = Router::new()
         .route("/api/auth/session", get(auth::get_session))
         .route("/api/auth/login", post(auth::login))
-        .with_state(auth.clone());
+        .route("/api", any(api_not_found))
+        .route("/api/", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
+        .with_state(auth.clone())
+        .merge(
+            Router::new()
+                .route("/api/health", get(healthz))
+                .with_state(state.db.clone()),
+        );
 
     let feed_routes = Router::new()
         .route("/api/feeds/foryou", get(feed::get_for_you_feed))
@@ -58,5 +100,13 @@ pub fn build_app(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(auth, auth::require_session))
         .with_state(state);
 
-    auth_routes.merge(feed_routes)
+    let router = public_routes.merge(feed_routes);
+
+    match static_dir {
+        // Unknown non-API paths fall back to index.html (200) so client-side navigation works
+        Some(dir) => router.fallback_service(
+            ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html"))),
+        ),
+        None => router,
+    }
 }

@@ -65,7 +65,7 @@ async fn main() {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(host != "127.0.0.1" && host != "localhost");
 
-    let app = build_app(AppState::new(
+    let mut state = AppState::new(
         AuthConfig {
             app_password,
             session_secret,
@@ -73,7 +73,13 @@ async fn main() {
         },
         db,
         upstream,
-    ));
+    );
+    if let Ok(dir) = std::env::var("STATIC_DIR")
+        && !dir.trim().is_empty()
+    {
+        state = state.with_static_dir(dir.into());
+    }
+    let app = build_app(state);
 
     let addr = format!("{host}:{port}");
     tracing::info!("Backend in ascolto su http://{addr}");
