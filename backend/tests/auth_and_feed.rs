@@ -47,9 +47,10 @@ impl TestDatabase {
         });
         let id = DB_COUNTER.fetch_add(1, Ordering::SeqCst);
         let db_name = format!(
-            "newsletter_test_{}_{}",
+            "newsletter_test_{}_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0) + id as i64
+            Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            id
         );
 
         let mut admin = PgConnection::connect(&admin_url)
