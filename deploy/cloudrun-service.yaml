@@ -10,8 +10,8 @@ spec:
       annotations:
         autoscaling.knative.dev/minScale: "0"
         autoscaling.knative.dev/maxScale: "3"
+        run.googleapis.com/startup-cpu-boost: "true"
         run.googleapis.com/cloudsql-instances: "__CLOUD_SQL_CONNECTION_NAME__"
-        run.googleapis.com/container-dependencies: '{"app":["litellm"]}'
     spec:
       containers:
         - name: app
@@ -78,7 +78,7 @@ spec:
                   key: latest
           resources:
             limits:
-              cpu: "1"
+              cpu: "2"
               memory: 2Gi
           startupProbe:
             httpGet:
