@@ -86,4 +86,4 @@ spec:
               port: 4000
             initialDelaySeconds: 3
             periodSeconds: 3
-            failureThreshold: 20
+            failureThreshold: 40
